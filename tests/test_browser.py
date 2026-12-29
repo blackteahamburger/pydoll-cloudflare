@@ -1,0 +1,359 @@
+"""Integration checks with a local HTTP server. Opt in via PYDOLL_TEST_BROWSER."""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, cast
+from unittest.mock import patch
+
+from pydoll import NetworkEvent
+from pydoll.constants import PageLoadState
+from pydoll.exceptions import (
+    ConnectionException,
+    HTTPError,
+    NavigationError,
+    WaitTimeout,
+)
+from site_fixture import BINARY, AsyncBrowser, SyncBrowser, options, site
+
+from pydoll_cloudflare import ChallengeTimeout, NavigationResult, navigate
+from pydoll_cloudflare.sync import navigate as visit
+
+if TYPE_CHECKING:
+    from pydoll.protocol.network.events import ResponseReceivedEventParams
+
+
+@unittest.skipUnless(BINARY, "set PYDOLL_TEST_BROWSER to a Chrome or Edge executable")
+class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the event loop and concurrent visits in a real browser."""
+
+    async def asyncSetUp(self) -> None:
+        self.requests: list[str] = []
+        self.base, self.requested, self.release = self.enterContext(
+            site(requests=self.requests)
+        )
+        self.browser = await self.enterAsyncContext(
+            AsyncBrowser(options=options(BINARY))
+        )
+        self.tab = await self.browser.start()
+
+    async def test_documents(self) -> None:
+        for path in ("ok", "redirect", "child", "pass", "twice"):
+            with self.subTest(path=path):
+                result = await navigate(self.tab, self.base + "/" + path, timeout=5)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.challenged, path in {"pass", "twice"})
+                self.assertEqual(
+                    result.url, self.base + ("/child" if path == "child" else "/ok")
+                )
+        url = self.base + "/ok#text"
+        self.assertEqual(
+            await navigate(self.tab, url, timeout=3), NavigationResult(url, None)
+        )
+
+    async def test_http_errors_and_immediate_redirects(self) -> None:
+        for path in (
+            "403",
+            "other",
+            "404",
+            "503",
+            "redirect404",
+            "to-error",
+            "jump",
+            "to-jump",
+        ):
+            with self.subTest(path=path), self.assertRaises(HTTPError):
+                await navigate(self.tab, self.base + "/" + path, timeout=5)
+        result = await navigate(
+            self.tab, self.base + "/to-error", raise_for_status=False, timeout=4
+        )
+        self.assertEqual(
+            result, NavigationResult(self.base + "/404", 404, challenged=True)
+        )
+        with self.assertRaises(NavigationError):
+            await navigate(self.tab, self.base + "/no-content", timeout=3)
+
+    async def test_wait_and_user_action(self) -> None:
+        task = asyncio.create_task(
+            navigate(self.tab, self.base + "/button", timeout=8, auto_click=False)
+        )
+        button = await self.tab.query("#continue", timeout=4)
+        self.assertFalse(task.done())
+        await button.click()
+        self.assertEqual(
+            await task, NavigationResult(self.base + "/ok", 200, challenged=True)
+        )
+
+    async def test_click_on_current_document_only(self) -> None:
+        stopped = asyncio.Event()
+
+        async def press_button(*_args: object, **_kwargs: object) -> None:
+            try:
+                button = await self.tab.query("#continue", timeout=2)
+                await button.click()
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        with patch.object(
+            self.tab, "_handle_cloudflare_turnstile", side_effect=press_button
+        ) as handler:
+            result = await navigate(self.tab, self.base + "/button", timeout=5)
+            self.assertEqual(
+                result, NavigationResult(self.base + "/ok", 200, challenged=True)
+            )
+            self.assertEqual(self.requests, ["/button", "/ok"])
+            self.assertTrue(stopped.is_set())
+            self.assertFalse(
+                self.tab.network_events_enabled or self.tab.page_events_enabled
+            )
+            await navigate(self.tab, self.base + "/ok", timeout=4)
+            handler.assert_awaited_once()
+
+    async def test_unmarked_or_disabled_interaction(self) -> None:
+        with patch.object(self.tab, "_handle_cloudflare_turnstile") as handler:
+            for path in ("ok", "child", "403", "other", "pass", "twice"):
+                marked = path in {"pass", "twice"}
+                result = await navigate(
+                    self.tab,
+                    self.base + "/" + path,
+                    timeout=4,
+                    auto_click=not marked,
+                    raise_for_status=False,
+                )
+                self.assertEqual(result.challenged, marked)
+            handler.assert_not_called()
+
+    async def test_restarts_on_second_marked_document(self) -> None:
+        stopped = asyncio.Event()
+
+        async def interact(*_args: object, **_kwargs: object) -> None:
+            if await self.tab.current_url() == self.base + "/to-button":
+                self.release.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            self.assertTrue(stopped.is_set())
+            button = await self.tab.query("#continue", timeout=2)
+            await button.click()
+
+        with patch.object(
+            self.tab, "_handle_cloudflare_turnstile", side_effect=interact
+        ) as handler:
+            result = await navigate(self.tab, self.base + "/to-button", timeout=5)
+        self.assertEqual(
+            result, NavigationResult(self.base + "/ok", 200, challenged=True)
+        )
+        self.assertEqual(handler.await_count, 2)
+        self.assertEqual(self.requests, ["/to-button", "/pixel", "/button", "/ok"])
+
+    async def test_concurrent_interaction_modes(self) -> None:
+        other = await self.browser.new_tab()
+
+        async def press_button(*_args: object, **_kwargs: object) -> None:
+            button = await self.tab.query("#continue", timeout=2)
+            await button.click()
+
+        with (
+            patch.object(other, "_handle_cloudflare_turnstile") as disabled,
+            patch.object(
+                self.tab, "_handle_cloudflare_turnstile", side_effect=press_button
+            ) as active,
+        ):
+            url = self.base + "/button"
+            passive = asyncio.create_task(
+                navigate(other, url, timeout=8, auto_click=False)
+            )
+            button = await other.query("#continue", timeout=3)
+            expected = NavigationResult(self.base + "/ok", 200, challenged=True)
+            self.assertEqual(await navigate(self.tab, url, timeout=4), expected)
+            self.assertFalse(passive.done())
+            await button.click()
+            self.assertEqual(await passive, expected)
+            active.assert_awaited_once()
+            disabled.assert_not_called()
+
+    async def test_cancel_inside_handler_and_reuse(self) -> None:
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def wait(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        with patch.object(self.tab, "_handle_cloudflare_turnstile", side_effect=wait):
+            job = asyncio.create_task(
+                navigate(self.tab, self.base + "/hold", timeout=8)
+            )
+            await asyncio.wait_for(started.wait(), 4)
+            job.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await job
+            self.assertTrue(stopped.is_set())
+            self.assertFalse(
+                self.tab.network_events_enabled or self.tab.page_events_enabled
+            )
+            result = await navigate(self.tab, self.base + "/ok", timeout=3)
+            self.assertFalse(result.challenged)
+
+    async def test_timeout_during_initial_response_and_reuse(self) -> None:
+        with self.assertRaises(WaitTimeout) as caught:
+            await navigate(self.tab, self.base + "/deferred", timeout=0.15)
+        self.assertNotIsInstance(caught.exception, ChallengeTimeout)
+        self.assertFalse(
+            self.tab.network_events_enabled or self.tab.page_events_enabled
+        )
+        result = await navigate(self.tab, self.base + "/ok", timeout=3)
+        self.assertEqual(result, NavigationResult(self.base + "/ok", 200))
+
+    async def test_timeout_and_later_reuse(self) -> None:
+        for path in ("hold", "marked200"):
+            with (
+                self.subTest(path=path),
+                patch.object(self.tab, "_handle_cloudflare_turnstile") as handler,
+            ):
+                with self.assertRaises(ChallengeTimeout):
+                    await navigate(
+                        self.tab,
+                        self.base + "/" + path,
+                        timeout=0.7,
+                        raise_for_status=False,
+                    )
+                # A completed handler does not imply a successful navigation.
+                handler.assert_awaited_once()
+            self.assertFalse(
+                self.tab.network_events_enabled or self.tab.page_events_enabled
+            )
+            (await navigate(self.tab, self.base + "/ok", timeout=3)).raise_for_status()
+
+    async def test_ownership_and_cancel(self) -> None:
+        tab = self.tab
+        await tab.enable_network_events()
+        await tab.enable_page_events()
+        hits: list[int] = []
+        seen = asyncio.Event()
+
+        def record(event: dict[str, object]) -> None:
+            p = cast("ResponseReceivedEventParams", event["params"])
+            if p["type"] == "Document":
+                hits.append(p["response"]["status"])
+                seen.set()
+
+        ident = await tab.on(NetworkEvent.RESPONSE_RECEIVED, record)  # pyright: ignore[reportUnknownMemberType]
+        try:
+            job = asyncio.create_task(navigate(tab, self.base + "/hold", timeout=8))
+            await asyncio.wait_for(seen.wait(), 4)
+            with self.assertRaises(RuntimeError):
+                await navigate(tab, self.base + "/ok", timeout=4)
+            job.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await job
+            self.assertTrue(tab.page_events_enabled and tab.network_events_enabled)
+            await navigate(tab, self.base + "/ok", timeout=4)
+            self.assertEqual(hits, [403, 200])
+        finally:
+            await tab.remove_callback(ident)
+            await tab.disable_network_events()
+            await tab.disable_page_events()
+
+    async def test_load_state_is_captured_for_each_navigation(self) -> None:
+        other = await self.browser.new_tab()
+        slow = asyncio.create_task(navigate(self.tab, self.base + "/image", timeout=9))
+        try:
+            self.assertTrue(await asyncio.to_thread(self.requested.wait, 3))
+            self.browser.options.page_load_state = PageLoadState.INTERACTIVE
+            early = await navigate(other, self.base + "/image", timeout=3)
+            self.assertEqual(early.status_code, 200)
+            self.assertFalse(slow.done())
+        finally:
+            self.release.set()
+        self.assertEqual((await slow).status_code, 200)
+        self.assertEqual(
+            self.browser.options.page_load_state, PageLoadState.INTERACTIVE
+        )
+
+    async def test_close_while_waiting(self) -> None:
+        await self.browser.new_tab()
+        task = asyncio.create_task(
+            navigate(self.tab, self.base + "/button", timeout=8, auto_click=False)
+        )
+        await self.tab.query("#continue", timeout=4)
+        await self.tab.close()
+        with self.assertRaises(ConnectionException):
+            await asyncio.wait_for(task, 1.5)
+
+    async def test_future_navigation_is_out_of_scope(self) -> None:
+        first = await navigate(self.tab, self.base + "/later", timeout=4)
+        self.assertEqual(first.status_code, 200)
+        await self.tab.wait_for_url(self.base + "/404", timeout=4)
+
+
+@unittest.skipUnless(BINARY, "set PYDOLL_TEST_BROWSER to a Chrome or Edge executable")
+class SyncTests(unittest.TestCase):
+    """Run the same navigation policy on PyDoll's blocking facade."""
+
+    def setUp(self) -> None:
+        self.base, self.requested, self.release = self.enterContext(site())
+        self.browser = self.enterContext(SyncBrowser(options=options(BINARY)))
+        self.tab = self.browser.start()
+
+    def test_blocking_navigation(self) -> None:
+        for path in ("ok", "redirect", "child", "pass", "twice"):
+            result = visit(self.tab, self.base + "/" + path, timeout=5)
+            self.assertEqual(result.challenged, path in {"pass", "twice"})
+            self.assertEqual(result.status_code, 200)
+        self.assertIsNone(
+            visit(self.tab, self.base + "/ok#part", timeout=4).status_code
+        )
+        for path in ("403", "other", "redirect404", "to-error", "jump", "to-jump"):
+            with self.subTest(path=path), self.assertRaises(HTTPError):
+                visit(self.tab, self.base + "/" + path, timeout=5)
+        with self.assertRaises(ChallengeTimeout):
+            visit(self.tab, self.base + "/hold", timeout=0.6)
+        self.assertFalse(
+            self.tab.page_events_enabled or self.tab.network_events_enabled
+        )
+        self.assertEqual(visit(self.tab, self.base + "/ok", timeout=4).status_code, 200)
+
+    def test_blocking_interaction_and_status_opt_out(self) -> None:
+        async def press_button(*_args: object, **_kwargs: object) -> None:
+            button = await self.tab.impl.query("#continue", timeout=2)
+            await button.click()
+
+        with patch.object(
+            self.tab.impl, "_handle_cloudflare_turnstile", side_effect=press_button
+        ) as handler:
+            with self.assertRaises(ChallengeTimeout):
+                visit(self.tab, self.base + "/button", timeout=0.7, auto_click=False)
+            handler.assert_not_called()
+            result = visit(self.tab, self.base + "/button", timeout=5)
+            self.assertEqual(
+                result, NavigationResult(self.base + "/ok", 200, challenged=True)
+            )
+            handler.assert_awaited_once()
+        result = visit(self.tab, self.base + "/404", timeout=5, raise_for_status=False)
+        self.assertEqual(result, NavigationResult(self.base + "/404", 404))
+
+    def test_threaded_tabs(self) -> None:
+        self.tab.enable_network_events()
+        other = self.browser.new_tab()
+        with ThreadPoolExecutor(2) as workers:
+            pending = workers.submit(visit, self.tab, self.base + "/image", timeout=9)
+            try:
+                self.assertTrue(self.requested.wait(3))
+                with self.assertRaises(RuntimeError):
+                    visit(self.tab, self.base + "/ok", timeout=2)
+                fast = workers.submit(visit, other, self.base + "/ok", timeout=4)
+                self.assertEqual(fast.result(5).status_code, 200)
+                self.assertFalse(pending.done())
+            finally:
+                self.release.set()
+            self.assertEqual(pending.result(5).status_code, 200)
+        self.assertTrue(self.tab.network_events_enabled)
+        self.assertFalse(self.tab.page_events_enabled)
+        self.tab.disable_network_events()

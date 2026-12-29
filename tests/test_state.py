@@ -1,0 +1,462 @@
+"""Deterministic CDP ordering, error policy and cancellation tests."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import unittest
+from typing import TYPE_CHECKING, cast
+from unittest.mock import MagicMock, patch
+
+from pydoll import NetworkEvent, PageEvent, Response, Tab
+from pydoll.constants import PageLoadState
+from pydoll.exceptions import (
+    CommandExecutionTimeout,
+    HTTPError,
+    NavigationError,
+    TargetCrashed,
+    WaitTimeout,
+    WebSocketConnectionClosed,
+)
+from pydoll.protocol.inspector.events import InspectorEvent
+
+from pydoll_cloudflare import ChallengeTimeout, NavigationResult, navigate
+from pydoll_cloudflare._core import Navigation
+from pydoll_cloudflare.sync import navigate as sync_navigate
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pydoll.protocol.page.methods import NavigateResult
+    from pydoll.protocol.page.types import Frame
+
+    from pydoll_cloudflare._core import Event
+
+URL = "https://example.invalid/"
+
+
+def _mock_tab(*, page: bool = True, network: bool = True) -> MagicMock:
+    tab = MagicMock(
+        spec=Tab,
+        _browser=MagicMock(),
+        _connection_handler=MagicMock(),
+        page_events_enabled=page,
+        network_events_enabled=network,
+        page_load_event=PageEvent.DOM_CONTENT_EVENT_FIRED,
+    )
+    tab.on.side_effect = range(1, 9)
+    tab._connection_handler.wait_disconnected = asyncio.Event().wait
+    return tab
+
+
+def _document(
+    loader: str = "one",
+    t: float = 10,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+    frame: str = "root",
+    kind: str = "Document",
+) -> Event:
+    return {
+        "method": NetworkEvent.RESPONSE_RECEIVED,
+        "params": {
+            "timestamp": t,
+            "loaderId": loader,
+            "frameId": frame,
+            "type": kind,
+            "response": {
+                "status": status,
+                "headers": headers or {},
+                "url": URL + loader,
+            },
+        },
+    }
+
+
+def _snapshot(loader: str, **extra: str) -> Frame:
+    return cast("Frame", {"id": "root", "loaderId": loader, **extra})
+
+
+def _dom(t: float) -> Event:
+    return {"method": PageEvent.DOM_CONTENT_EVENT_FIRED, "params": {"timestamp": t}}
+
+
+class StateTests(unittest.TestCase):
+    """Match response metadata and readiness across document changes."""
+
+    def setUp(self) -> None:
+        self.n = Navigation(URL, 4, PageEvent.DOM_CONTENT_EVENT_FIRED)
+        self.n.start({"frameId": "root", "loaderId": "one"})
+
+    def test_ignore_stale_and_child_requests(self) -> None:
+        for event in (
+            _document(loader="older"),
+            _document(frame="other"),
+            _document(kind="Fetch"),
+            _dom(5),
+            _document(),
+        ):
+            self.assertFalse(self.n.accept(event))
+        self.assertTrue(self.n.accept(_dom(11)))
+        self.assertFalse(self.n.matches(_snapshot("other")))
+        self.assertTrue(self.n.matches(_snapshot("one")))
+        self.assertEqual(self.n.result, NavigationResult(URL + "one", 200))
+
+    def test_early_readiness(self) -> None:
+        self.assertFalse(self.n.accept(_dom(11)))
+        self.assertTrue(self.n.accept(_document()))
+
+    def test_challenge_replacement(self) -> None:
+        held = {"CF-MitIgAtEd": "challenge"}
+        for event in (
+            _document(headers=held),
+            _dom(11),
+            _document("two", 12, 403, held),
+            _dom(13),
+        ):
+            self.assertEqual(
+                self.n.accept(event),
+                event["method"] == PageEvent.DOM_CONTENT_EVENT_FIRED,
+            )
+            self.assertIsNone(self.n.result)
+        self.assertIsInstance(self.n.expired(), ChallengeTimeout)
+        self.assertFalse(self.n.accept(_document("three", 14, 503)))
+        self.assertNotIsInstance(self.n.expired(), ChallengeTimeout)
+        self.assertFalse(self.n.accept(_document("two", 12, 403, held)))
+        self.assertTrue(self.n.accept(_dom(15)))
+        self.assertTrue(self.n.matches(_snapshot("three")))
+        self.assertEqual(
+            self.n.result, NavigationResult(URL + "three", 503, challenged=True)
+        )
+        with self.assertRaises(HTTPError):
+            cast("NavigationResult", self.n.result).raise_for_status()
+
+    def test_bad_status_uses_pydoll(self) -> None:
+        with patch.object(Response, "raise_for_status", autospec=True) as check:
+            NavigationResult(URL, 418).raise_for_status()
+            check.assert_called_once()
+            called = check.call_args.args[0]
+            self.assertEqual((called.url, called.status_code), (URL, 418))
+            NavigationResult(URL, None).raise_for_status()
+            check.assert_called_once()
+
+    def test_unreachable_document(self) -> None:
+        self.n.accept(_document())
+        with self.assertRaises(NavigationError):
+            self.n.matches(_snapshot("one", unreachableUrl=URL))
+
+    def test_irrelevant_or_missing_event_data(self) -> None:
+        self.n.record(_document(kind="Fetch"))
+        self.n.record({"method": NetworkEvent.RESPONSE_RECEIVED})
+        for method in (
+            PageEvent.DOM_CONTENT_EVENT_FIRED,
+            InspectorEvent.TARGET_CRASHED,
+            InspectorEvent.DETACHED,
+        ):
+            self.n.record({"method": method, "sessionId": "child"})
+        self.n.record({**_document(), "sessionId": "child"})
+        self.assertTrue(self.n.queue.empty())
+        self.assertFalse(self.n.accept({"method": PageEvent.DOM_CONTENT_EVENT_FIRED}))
+        self.assertFalse(self.n.accept({"method": PageEvent.LOAD_EVENT_FIRED}))
+
+    def test_navigation_errors(self) -> None:
+        for error in ({"isDownload": True}, {"errorText": "cancelled"}):
+            with self.subTest(error=error), self.assertRaises(NavigationError):
+                self.n.start(cast("NavigateResult", error))
+        self.assertFalse(self.n.start({"frameId": "root"}))
+
+    def test_renderer_signals(self) -> None:
+        with self.assertRaises(TargetCrashed):
+            self.n.accept({"method": InspectorEvent.TARGET_CRASHED})
+        with self.assertRaises(WebSocketConnectionClosed):
+            self.n.accept({"method": InspectorEvent.DETACHED})
+
+    def test_invalid_arguments(self) -> None:
+        for value in (-1, 0, float("nan"), float("inf")):
+            with self.subTest(timeout=value), self.assertRaises(ValueError):
+                Navigation(URL, value, PageEvent.LOAD_EVENT_FIRED)
+        for url in ("about:blank", "/relative", "http:///"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                Navigation(url, 4, PageEvent.LOAD_EVENT_FIRED)
+
+    def test_same_options_for_both_entry_points(self) -> None:
+        async_args = inspect.signature(navigate)
+        sync_args = inspect.signature(sync_navigate)
+        self.assertEqual(
+            list(async_args.parameters.values())[1:],
+            list(sync_args.parameters.values())[1:],
+        )
+        self.assertEqual(async_args.return_annotation, sync_args.return_annotation)
+
+
+class CleanupTests(unittest.IsolatedAsyncioTestCase):
+    """Keep caller-owned state intact on all exit paths."""
+
+    async def test_unsupported_browser_load_state(self) -> None:
+        tab = _mock_tab()
+        del tab.page_load_event
+        tab._browser.options.page_load_state = PageLoadState.LOADING
+        tab._PAGE_LOAD_EVENT_MAP = Tab._PAGE_LOAD_EVENT_MAP  # pyright: ignore[reportPrivateUsage]
+        with self.assertRaisesRegex(ValueError, "Unsupported PyDoll"):
+            await navigate(tab, URL)
+        tab.on.assert_not_called()
+
+    async def test_cancel_during_event_domain_setup(self) -> None:
+        # The browser can enable a domain before the command acknowledgement.
+        tab = _mock_tab(page=False, network=False)
+        pending = asyncio.Event()
+
+        async def enable() -> None:
+            pending.set()
+            await asyncio.Event().wait()
+
+        tab.enable_network_events = enable
+        job = asyncio.create_task(navigate(tab, URL))
+        await asyncio.wait_for(pending.wait(), 1)
+        job.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await job
+        tab.disable_network_events.assert_awaited_once()
+        tab.disable_page_events.assert_awaited_once()
+        tab.on.assert_not_called()
+
+    async def test_partial_registration_cleanup(self) -> None:
+        tab = _mock_tab(page=False, network=False)
+        tab.on.side_effect = [17, RuntimeError("listener error")]
+        with self.assertRaisesRegex(RuntimeError, "listener error"):
+            await navigate(tab, URL)
+        tab.remove_callback.assert_awaited_once_with(17)
+        tab.disable_network_events.assert_awaited_once()
+        tab.disable_page_events.assert_awaited_once()
+
+    async def test_cancel_pending_command_retains_cancellation(self) -> None:
+        tab = _mock_tab(network=False)
+        tab.disable_network_events.side_effect = CommandExecutionTimeout()
+        started = asyncio.Event()
+
+        async def hold(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        tab.execute_command = hold
+        task = asyncio.create_task(navigate(tab, URL))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError) as caught:
+            await task
+        self.assertIn("restore", caught.exception.__notes__[0])
+        self.assertEqual(tab.remove_callback.await_count, 4)
+        tab.disable_network_events.assert_awaited_once()
+        tab.disable_page_events.assert_not_called()
+
+    async def test_cleanup_after_success(self) -> None:
+        tab = _mock_tab(network=False)
+        tab.disable_network_events.side_effect = [
+            WebSocketConnectionClosed(),
+            CommandExecutionTimeout(),
+        ]
+        tab.execute_command.return_value = {"result": {"frameId": "root"}}
+        tab.current_url.return_value = URL
+        self.assertEqual(await navigate(tab, URL), NavigationResult(URL, None))
+        with self.assertRaises(CommandExecutionTimeout):
+            await navigate(tab, URL)
+        self.assertEqual(tab.remove_callback.await_count, 8)
+
+    async def test_ordinary_wait_timeout(self) -> None:
+        tab = _mock_tab()
+        tab.execute_command.return_value = {
+            "result": {"frameId": "root", "loaderId": "one"}
+        }
+        with self.assertRaises(WaitTimeout) as raised:
+            await navigate(tab, URL, timeout=0.1)
+        self.assertNotIsInstance(raised.exception, ChallengeTimeout)
+        self.assertEqual(tab.remove_callback.await_count, 4)
+
+
+class InteractionTests(unittest.IsolatedAsyncioTestCase):
+    """Drive real navigation logic with ordered and deliberately stale CDP events."""
+
+    def setUp(self) -> None:
+        self.tab = _mock_tab()
+        self.handlers: dict[str, Callable[[Event], None]] = {}
+        self.tab.on.side_effect = self.on
+        self.tab.remove_callback.side_effect = self.handlers.pop
+        self.tab.execute_command.side_effect = self.execute
+        self.frame = "one"
+        self.first = _document(headers={"cf-mitigated": "challenge"})
+        self.visits = 0
+        self.addCleanup(self.assert_clean)
+
+    def assert_clean(self) -> None:
+        self.assertEqual(self.handlers, {})
+        self.assertLessEqual(self.visits, 1)
+
+    def on(self, method: str, callback: Callable[[Event], None]) -> str:
+        self.handlers[method] = callback
+        return method
+
+    def emit(self, event: Event) -> None:
+        self.handlers[cast("str", event["method"])](event)
+
+    def execute(self, command: dict[str, object], *, timeout: int) -> Event:
+        self.assertGreaterEqual(timeout, 1)
+        if command["method"] == "Page.navigate":
+            self.visits += 1
+            self.emit(self.first)
+            self.emit(_dom(11))
+            return {"result": {"frameId": "root", "loaderId": "one"}}
+        self.assertEqual(command["method"], "Page.getFrameTree")
+        frame = {"id": "root", "loaderId": self.frame}
+        return {"result": {"frameTree": {"frame": frame}}}
+
+    async def test_tab_load_event_takes_precedence_over_browser(self) -> None:
+        self.tab._browser.options.page_load_state = PageLoadState.COMPLETE
+        self.first = _document()
+        self.assertEqual(
+            await navigate(self.tab, URL, timeout=1), NavigationResult(URL + "one", 200)
+        )
+        self.assertEqual(
+            self.tab._browser.options.page_load_state, PageLoadState.COMPLETE
+        )
+
+    async def test_browser_default_without_tab_override(self) -> None:
+        del self.tab.page_load_event
+        self.tab._browser.options.page_load_state = PageLoadState.INTERACTIVE
+        self.tab._PAGE_LOAD_EVENT_MAP = Tab._PAGE_LOAD_EVENT_MAP  # pyright: ignore[reportPrivateUsage]
+        self.first = _document()
+        result = await navigate(self.tab, URL, timeout=1)
+        self.assertEqual(result, NavigationResult(URL + "one", 200))
+
+    async def test_replacement_drains_previous_handler(self) -> None:
+        stopped = asyncio.Event()
+
+        async def interact(*_args: object, **_kwargs: object) -> None:
+            if self.frame == "one":
+                self.frame = "two"
+                self.emit(_document("two", 12, 403, {"Cf-Mitigated": "challenge"}))
+                self.emit(_dom(13))
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError as exc:
+                    await asyncio.sleep(0)
+                    stopped.set()
+                    msg = "late failure in the replaced document"
+                    raise RuntimeError(msg) from exc
+            self.assertTrue(stopped.is_set())
+            self.frame = "three"
+            self.emit(_document("three", 14))
+            self.emit(_dom(15))
+
+        handler = self.tab._handle_cloudflare_turnstile
+        handler.side_effect = interact
+        result = await navigate(self.tab, URL, timeout=1)
+        self.assertEqual(result, NavigationResult(URL + "three", 200, challenged=True))
+        self.assertEqual(handler.await_count, 2)
+
+    async def test_completed_handler_does_not_run_again_on_duplicate_events(
+        self,
+    ) -> None:
+        def repeat(*_args: object, **_kwargs: object) -> None:
+            self.emit(_dom(11))
+            self.emit(self.first)
+            asyncio.get_running_loop().call_soon(self.emit, _dom(11))
+
+        handler = self.tab._handle_cloudflare_turnstile
+        handler.side_effect = repeat
+        with self.assertRaises(ChallengeTimeout):
+            await navigate(self.tab, URL, timeout=0.1)
+        handler.assert_awaited_once()
+
+    async def test_longer_visit_does_not_inherit_a_five_second_widget_limit(
+        self,
+    ) -> None:
+        def interact(_event: object, *, time_to_wait_captcha: float) -> None:
+            self.assertEqual(time_to_wait_captcha, 20)
+            self.frame = "two"
+            self.emit(_document("two", 12))
+            self.emit(_dom(13))
+
+        self.tab._handle_cloudflare_turnstile.side_effect = interact
+        result = await navigate(self.tab, URL, timeout=20)
+        self.assertEqual(result, NavigationResult(URL + "two", 200, challenged=True))
+        self.tab._handle_cloudflare_turnstile.assert_awaited_once()
+
+    async def test_failed_interaction_is_not_silently_retried(self) -> None:
+        self.tab._handle_cloudflare_turnstile.side_effect = RuntimeError("bad handler")
+        with self.assertRaisesRegex(RuntimeError, "bad handler"):
+            await navigate(self.tab, URL, timeout=1)
+        self.tab._handle_cloudflare_turnstile.assert_awaited_once()
+
+    async def test_stale_document_before_action(self) -> None:
+        self.frame = "newer"
+        with self.assertRaises(ChallengeTimeout):
+            await navigate(self.tab, URL, timeout=0.1)
+        self.tab._handle_cloudflare_turnstile.assert_not_called()
+
+    async def test_early_load_is_superseded_before_frame_check(self) -> None:
+        self.first = _document()
+        self.frame = "newer"
+        with self.assertRaises(WaitTimeout) as caught:
+            await navigate(self.tab, URL, timeout=0.1)
+        self.assertNotIsInstance(caught.exception, ChallengeTimeout)
+        self.tab._handle_cloudflare_turnstile.assert_not_called()
+
+    async def test_connection_loss_during_interaction(self) -> None:
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def disconnect() -> WebSocketConnectionClosed:
+            await started.wait()
+            return WebSocketConnectionClosed()
+
+        async def hold(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.tab._connection_handler.wait_disconnected = disconnect
+        self.tab._handle_cloudflare_turnstile.side_effect = hold
+        with self.assertRaises(WebSocketConnectionClosed):
+            await navigate(self.tab, URL, timeout=1)
+        self.assertTrue(stopped.is_set())
+
+    async def test_expiration_while_interacting(self) -> None:
+        stopped = asyncio.Event()
+
+        async def hold(*_args: object, **_kwargs: object) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.tab._handle_cloudflare_turnstile.side_effect = hold
+        with self.assertRaises(ChallengeTimeout):
+            await navigate(self.tab, URL, timeout=0.1)
+        self.assertTrue(stopped.is_set())
+
+    async def test_passive_mode_never_starts_handler(self) -> None:
+        with self.assertRaises(ChallengeTimeout):
+            await navigate(self.tab, URL, timeout=0.1, auto_click=False)
+        self.tab._handle_cloudflare_turnstile.assert_not_called()
+
+    async def test_cancel_while_interacting(self) -> None:
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def hold(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                stopped.set()
+
+        self.tab._handle_cloudflare_turnstile.side_effect = hold
+        job = asyncio.create_task(navigate(self.tab, URL, timeout=4))
+        await asyncio.wait_for(started.wait(), 1)
+        job.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await job
+        self.assertTrue(stopped.is_set())
