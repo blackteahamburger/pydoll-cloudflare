@@ -1,10 +1,10 @@
-"""PyDoll 3.0.1 operations without public Tab equivalents."""
+"""Prefer public PyDoll operations and isolate the 3.0.1 fallbacks."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, TypeVar, cast
 
-from pydoll import PageEvent
+from pydoll import PageEvent, sync
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -39,14 +39,21 @@ def page_load_event(tab: Tab) -> PageEvent:
 
 async def watch_disconnect(tab: Tab) -> None:
     # PyDoll returns a connection error, including when the tab is already gone.
-    raise await tab._connection_handler.wait_disconnected()  # pyright: ignore[reportPrivateUsage]
+    wait = getattr(tab, "wait_disconnected", None)
+    if wait is None:
+        wait = tab._connection_handler.wait_disconnected  # pyright: ignore[reportPrivateUsage]
+    raise await wait()
 
 
 async def click_turnstile(tab: Tab, command_timeout: int) -> None:
     """Run PyDoll's existing handler on the loaded page without a second load."""
+    click = getattr(tab, "click_cloudflare_turnstile", None)
+    if click is not None:
+        await click(timeout=command_timeout)
+        return
     # In 3.0.1 the required event argument is unused. The public context
     # manager listens for a future load and leaves the callback detached.
-    await tab._handle_cloudflare_turnstile(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+    await tab._handle_cloudflare_turnstile(  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage, reportUnknownMemberType]
         {}, time_to_wait_captcha=command_timeout
     )
 
@@ -57,4 +64,7 @@ def run_sync(tab: SyncTab, operation: Coroutine[Any, Any, T]) -> T:
     Returns:
         The value returned by the coroutine.
     """
+    runner = getattr(sync, "run_sync", None)
+    if runner is not None:
+        return cast("T", runner(operation))
     return cast("T", tab._run(operation))  # pyright: ignore[reportPrivateUsage]

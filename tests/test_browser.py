@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
-from pydoll import NetworkEvent
+from pydoll import NetworkEvent, Tab
 from pydoll.constants import PageLoadState
 from pydoll.exceptions import (
     ConnectionException,
@@ -20,6 +20,12 @@ from site_fixture import BINARY, AsyncBrowser, SyncBrowser, options, site
 
 from pydoll_cloudflare import ChallengeTimeout, NavigationResult, navigate
 from pydoll_cloudflare.sync import navigate as visit
+
+CLICK_METHOD = (
+    "click_cloudflare_turnstile"
+    if hasattr(Tab, "click_cloudflare_turnstile")
+    else "_handle_cloudflare_turnstile"
+)
 
 if TYPE_CHECKING:
     from pydoll.protocol.network.events import ResponseReceivedEventParams
@@ -97,9 +103,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 stopped.set()
 
-        with patch.object(
-            self.tab, "_handle_cloudflare_turnstile", side_effect=press_button
-        ) as handler:
+        with patch.object(self.tab, CLICK_METHOD, side_effect=press_button) as handler:
             result = await navigate(self.tab, self.base + "/button", timeout=5)
             self.assertEqual(
                 result, NavigationResult(self.base + "/ok", 200, challenged=True)
@@ -113,7 +117,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             handler.assert_awaited_once()
 
     async def test_unmarked_or_disabled_interaction(self) -> None:
-        with patch.object(self.tab, "_handle_cloudflare_turnstile") as handler:
+        with patch.object(self.tab, CLICK_METHOD) as handler:
             for path in ("ok", "child", "403", "other", "pass", "twice"):
                 marked = path in {"pass", "twice"}
                 result = await navigate(
@@ -140,9 +144,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             button = await self.tab.query("#continue", timeout=2)
             await button.click()
 
-        with patch.object(
-            self.tab, "_handle_cloudflare_turnstile", side_effect=interact
-        ) as handler:
+        with patch.object(self.tab, CLICK_METHOD, side_effect=interact) as handler:
             result = await navigate(self.tab, self.base + "/to-button", timeout=5)
         self.assertEqual(
             result, NavigationResult(self.base + "/ok", 200, challenged=True)
@@ -158,10 +160,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             await button.click()
 
         with (
-            patch.object(other, "_handle_cloudflare_turnstile") as disabled,
-            patch.object(
-                self.tab, "_handle_cloudflare_turnstile", side_effect=press_button
-            ) as active,
+            patch.object(other, CLICK_METHOD) as disabled,
+            patch.object(self.tab, CLICK_METHOD, side_effect=press_button) as active,
         ):
             url = self.base + "/button"
             passive = asyncio.create_task(
@@ -186,7 +186,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 stopped.set()
 
-        with patch.object(self.tab, "_handle_cloudflare_turnstile", side_effect=wait):
+        with patch.object(self.tab, CLICK_METHOD, side_effect=wait):
             job = asyncio.create_task(
                 navigate(self.tab, self.base + "/hold", timeout=8)
             )
@@ -215,7 +215,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         for path in ("hold", "marked200"):
             with (
                 self.subTest(path=path),
-                patch.object(self.tab, "_handle_cloudflare_turnstile") as handler,
+                patch.object(self.tab, CLICK_METHOD) as handler,
             ):
                 with self.assertRaises(ChallengeTimeout):
                     await navigate(
@@ -326,7 +326,7 @@ class SyncTests(unittest.TestCase):
             await button.click()
 
         with patch.object(
-            self.tab.impl, "_handle_cloudflare_turnstile", side_effect=press_button
+            self.tab.impl, CLICK_METHOD, side_effect=press_button
         ) as handler:
             with self.assertRaises(ChallengeTimeout):
                 visit(self.tab, self.base + "/button", timeout=0.7, auto_click=False)

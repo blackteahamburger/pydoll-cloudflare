@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import unittest
 from typing import TYPE_CHECKING, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydoll import NetworkEvent, PageEvent, Response, Tab
 from pydoll.constants import PageLoadState
@@ -21,6 +21,7 @@ from pydoll.exceptions import (
 from pydoll.protocol.inspector.events import InspectorEvent
 
 from pydoll_cloudflare import ChallengeTimeout, NavigationResult, navigate
+from pydoll_cloudflare._compat import run_sync
 from pydoll_cloudflare._core import Navigation
 from pydoll_cloudflare.sync import navigate as sync_navigate
 
@@ -44,6 +45,10 @@ def _mock_tab(*, page: bool = True, network: bool = True) -> MagicMock:
         network_events_enabled=network,
         page_load_event=PageEvent.DOM_CONTENT_EVENT_FIRED,
     )
+    # Model the 3.0.1 surface even when running against a newer checkout.
+    tab.wait_disconnected = None
+    tab.click_cloudflare_turnstile = None
+    tab._handle_cloudflare_turnstile = AsyncMock()
     tab.on.side_effect = range(1, 9)
     tab._connection_handler.wait_disconnected = asyncio.Event().wait
     return tab
@@ -178,6 +183,19 @@ class StateTests(unittest.TestCase):
         for url in ("about:blank", "/relative", "http:///"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 Navigation(url, 4, PageEvent.LOAD_EVENT_FIRED)
+
+    def test_sync_runner_prefers_public_api_and_supports_legacy_tabs(self) -> None:
+        tab = MagicMock()
+        tab._run.side_effect = asyncio.run
+        with patch(
+            "pydoll.sync.run_sync", side_effect=asyncio.run, create=True
+        ) as runner:
+            self.assertEqual(run_sync(tab, asyncio.sleep(0, result="public")), "public")
+            runner.assert_called_once()
+            tab._run.assert_not_called()
+        with patch("pydoll.sync.run_sync", None, create=True):
+            self.assertEqual(run_sync(tab, asyncio.sleep(0, result="legacy")), "legacy")
+            tab._run.assert_called_once()
 
     def test_same_options_for_both_entry_points(self) -> None:
         async_args = inspect.signature(navigate)
@@ -380,6 +398,22 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         result = await navigate(self.tab, URL, timeout=20)
         self.assertEqual(result, NavigationResult(URL + "two", 200, challenged=True))
         self.tab._handle_cloudflare_turnstile.assert_awaited_once()
+
+    async def test_public_tab_methods_take_precedence(self) -> None:
+        def click(*, timeout: float) -> None:
+            self.assertEqual(timeout, 20)
+            self.frame = "two"
+            self.emit(_document("two", 12))
+            self.emit(_dom(13))
+
+        self.tab.click_cloudflare_turnstile = AsyncMock(side_effect=click)
+        self.tab.wait_disconnected = AsyncMock(side_effect=asyncio.Event().wait)
+        self.tab._connection_handler = None
+        result = await navigate(self.tab, URL, timeout=20)
+        self.assertEqual(result, NavigationResult(URL + "two", 200, challenged=True))
+        self.tab.click_cloudflare_turnstile.assert_awaited_once()
+        self.tab._handle_cloudflare_turnstile.assert_not_called()
+        self.tab.wait_disconnected.assert_awaited_once()
 
     async def test_failed_interaction_is_not_silently_retried(self) -> None:
         self.tab._handle_cloudflare_turnstile.side_effect = RuntimeError("bad handler")

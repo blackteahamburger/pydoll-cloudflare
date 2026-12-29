@@ -89,8 +89,8 @@ stops its tasks, and restores the event domains it enabled. It leaves the tab
 open. Wait for application-specific DOM changes separately. A future script
 redirect can still happen after the function returns.
 
-See [PyDoll compatibility and upstream work](docs/upstream.md) for the private
-API dependencies, profile limitation and per-tab settings.
+See [PyDoll compatibility and upstream work](docs/upstream.md) for API selection,
+3.0.1 fallbacks, the profile limitation and per-tab settings.
 
 ## Tests
 

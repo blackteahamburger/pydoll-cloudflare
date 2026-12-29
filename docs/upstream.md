@@ -4,6 +4,22 @@ The package supports `pydoll-python>=3.0.1,<3.1` and has been tested against
 3.0.1. Version 3.0.0 lacks `TargetCrashed`. Recheck the private API calls in
 [`_compat.py`](../src/pydoll_cloudflare/_compat.py) before widening the range.
 
+## API selection
+
+The adapter selects each operation independently. A checkout containing only
+one of the upstream changes can use that API immediately. The released
+3.0.1 dependency still works without local patches.
+
+| Operation | Preferred public API | PyDoll 3.0.1 fallback |
+| --- | --- | --- |
+| Resolve the load event | `tab.page_load_event` | Read the tab's existing event map and the browser setting |
+| Observe connection loss | `await tab.wait_disconnected()` | Await the same signal on the tab's connection |
+| Interact with the loaded page | `await tab.click_cloudflare_turnstile(timeout=...)` | Call the existing private handler with its unused event argument |
+| Run on the sync tab's loop | `pydoll.sync.run_sync(operation)` | `tab._run(operation)` |
+
+These public interfaces are being tested together on a local PyDoll branch.
+Their availability in a published release has not been assumed.
+
 ## Which load event applies?
 
 The library captures the event once for each navigation. It first checks for
@@ -45,22 +61,22 @@ loaded left it waiting until an external 350 ms timeout fired, even with a
 starts an async callback in a separate task. In a cancellation test, that
 callback continued after the tab had already been reused.
 
-The adapter calls the [current-page handler](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/browser/tab.py#L2311-L2342)
+The public current-page action starts immediately. It finishes when the
+browser click completes and raises `WaitTimeout` if the control is unavailable.
+A new main document without the challenge marker is still required before
+navigation can succeed.
+
+On PyDoll 3.0.1, the adapter calls the [current-page handler](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/browser/tab.py#L2311-L2342)
 in a task owned by the visit. The handler can poll for a widget that appears
 later. Its default five-second limit would miss the delayed test widget.
 The adapter passes the navigation budget to PyDoll and the outer deadline
 bounds the whole visit, including fractional seconds and repeated documents.
 
-The handler returns `None` both after a click and when nothing appears.
+The 3.0.1 handler returns `None` both after a click and when nothing appears.
 It also catches errors such as a lost connection or a renderer crash.
 The library therefore observes document responses, disconnection and crash
-events independently. A useful follow-up upstream would be an awaitable
-current-page operation that reports whether it clicked, propagates connection
-errors and supports cancellation.
-
-The blocking adapter uses [SyncBase.impl and SyncBase._run()](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/sync/_runtime.py#L334-L355)
-to keep PyDoll objects on their owning loop. Use the async entry point in
-code already running on that loop.
+events independently. The sync entry point also uses the same loop as the
+tab. Use the async entry point when already running on that loop.
 
 ## Other issues reproduced in PyDoll 3.0.1
 
@@ -74,5 +90,7 @@ code already running on that loop.
 - Python 3.14 and 3.15 can report deprecation warnings from PyDoll's
   [Tab.on()](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/browser/tab.py#L2081-L2090)
   and [event dispatcher](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/connection/managers/events_manager.py#L209).
-  Those call sites use `asyncio.iscoroutinefunction`. The replacement is
-  `inspect.iscoroutinefunction`.
+  Those call sites use `asyncio.iscoroutinefunction`. The local dispatcher
+  calls the listener once and uses `inspect.isawaitable` on its return value.
+  This also covers asynchronous callable objects and regular functions
+  that return a coroutine. The sync API rejects asynchronous callbacks.
