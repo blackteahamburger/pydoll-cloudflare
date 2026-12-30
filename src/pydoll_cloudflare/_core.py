@@ -24,11 +24,17 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from pydoll.protocol.network.events import ResponseReceivedEvent
-    from pydoll.protocol.page.events import DomContentEventFiredEvent
+    from pydoll.protocol.page.events import (
+        DomContentEventFiredEvent,
+        LoadEventFiredEvent,
+    )
     from pydoll.protocol.page.methods import NavigateResult
     from pydoll.protocol.page.types import Frame
 
-Event = dict[str, object]
+# PyDoll 3.0.1's Tab.on() annotation rejects callbacks typed with CDPEvent.
+# See https://github.com/autoscrape-labs/pydoll/pull/494
+type Event = dict[str, object]
+
 _busy: set[int] = set()
 _lock = Lock()
 _log = logging.getLogger("pydoll_cloudflare")
@@ -95,7 +101,8 @@ class Navigation:
             msg = "timeout must be finite and positive"
             raise ValueError(msg)
         self.url = url
-        # asyncio.timeout enforces the total budget, including fractional seconds.
+        # PyDoll expects integer command timeouts. The outer
+        # asyncio.timeout still enforces the exact deadline.
         self.command_timeout = ceil(timeout)
         self.queue: asyncio.Queue[Event | asyncio.Task[None]] = asyncio.Queue()
         self.ready_event = ready_event
@@ -171,7 +178,9 @@ class Navigation:
         if method == InspectorEvent.DETACHED:
             raise WebSocketConnectionClosed
         if method == self.ready_event:
-            ready = cast("DomContentEventFiredEvent", event).get("params")
+            ready = cast("DomContentEventFiredEvent | LoadEventFiredEvent", event).get(
+                "params"
+            )
             if ready:
                 self.ready_at = max(self.ready_at, ready["timestamp"])
         elif method == NetworkEvent.RESPONSE_RECEIVED:

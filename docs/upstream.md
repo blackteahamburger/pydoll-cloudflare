@@ -6,27 +6,23 @@ The package supports `pydoll-python>=3.0.1,<3.1` and has been tested against
 
 ## API selection
 
-The adapter selects each operation independently. A checkout containing only
-one of the upstream changes can use that API immediately. The released
-3.0.1 dependency still works without local patches.
+The adapter checks for each operation independently. PyDoll 3.0.1 uses all
+four fallbacks and works without local patches. The last three APIs in the
+table are local proposals tested alongside the per-tab load event.
 
 | Operation | Preferred public API | PyDoll 3.0.1 fallback |
 | --- | --- | --- |
-| Resolve the load event | `tab.page_load_event` | Read the tab's existing event map and the browser setting |
+| Resolve the load event | `tab.page_load_event` ([PR #490](https://github.com/autoscrape-labs/pydoll/pull/490)) | Read the tab's existing event map and the browser setting |
 | Observe connection loss | `await tab.wait_disconnected()` | Await the same signal on the tab's connection |
 | Interact with the loaded page | `await tab.click_cloudflare_turnstile(timeout=...)` | Call the existing private handler with its unused event argument |
 | Run on the sync tab's loop | `pydoll.sync.run_sync(operation)` | `tab._run(operation)` |
 
-These public interfaces are being tested together on a local PyDoll branch.
-Their availability in a published release has not been assumed.
-
 ## Which load event applies?
 
-The library captures the event once for each navigation. It first checks for
-`tab.page_load_event`, proposed in [PyDoll PR #490](https://github.com/autoscrape-labs/pydoll/pull/490).
-With that API, `tab.page_load_state` follows the browser's current setting by
-default. An explicit override affects one tab. Setting it to `None` restores
-inheritance. The same behavior applies to the sync API.
+The library captures the event once for each navigation. With the proposed
+API, `tab.page_load_state` follows the browser's current setting by default.
+An explicit override affects one tab. Setting it to `None` restores inheritance.
+The same behavior applies to the sync API.
 
 PyDoll 3.0.1 only exposes the option on the browser. The adapter reads the
 same [event map and setting as PyDoll](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/browser/tab.py#L2187-L2198)
@@ -86,11 +82,19 @@ tab. Use the async entry point when already running on that loop.
   [tries to restore the missing backup](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/browser/chromium/base.py#L157-L171).
   Both Chrome and Edge raised `FileNotFoundError` before browser shutdown.
   Let PyDoll manage the temporary directory or use an initialized profile.
-  Browser startup and shutdown remain the caller's responsibility.
+  [PyDoll PR #492](https://github.com/autoscrape-labs/pydoll/pull/492) addresses
+  profile restoration during shutdown.
 - Python 3.14 and 3.15 can report deprecation warnings from PyDoll's
   [Tab.on()](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/browser/tab.py#L2081-L2090)
   and [event dispatcher](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/connection/managers/events_manager.py#L209).
-  Those call sites use `asyncio.iscoroutinefunction`. The local dispatcher
-  calls the listener once and uses `inspect.isawaitable` on its return value.
-  This also covers asynchronous callable objects and regular functions
-  that return a coroutine. The sync API rejects asynchronous callbacks.
+  [PyDoll PR #494](https://github.com/autoscrape-labs/pydoll/pull/494) updates
+  the callback annotations and checks the listener's return value with
+  `inspect.isawaitable`. In 3.0.1, `Tab.on()` declares a bare `dict` parameter
+  for callbacks. Once the minimum supported PyDoll version includes this fix,
+  revisit the [`Event` alias](../src/pydoll_cloudflare/_core.py) and remove
+  the two `Tab.on()` Pyright suppressions in [navigation](../src/pydoll_cloudflare/_navigate.py)
+  and the [browser tests](../tests/test_browser.py).
+- Requiring Python 3.12 or newer avoids the cancellation race described in
+  [PyDoll PR #493](https://github.com/autoscrape-labs/pydoll/pull/493).
+  Earlier versions of `asyncio.wait_for()` could return a CDP reply even when
+  the caller cancelled the operation in the same event loop iteration.

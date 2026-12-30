@@ -1,5 +1,5 @@
 preview        = true
-target-version = "py311"
+target-version = "py312"
 unsafe-fixes   = true
 
 [analyze]

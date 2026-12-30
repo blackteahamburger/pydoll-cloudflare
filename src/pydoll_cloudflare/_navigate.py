@@ -46,6 +46,7 @@ async def _listen(tab: Tab, nav: Navigation, stack: AsyncExitStack) -> None:
         stack.push_async_exit(partial(_disable, tab.disable_network_events))
         await tab.enable_network_events()
     for event in nav.events:
+        # PyDoll 3.0.1 uses a bare dict in the callback type (PyDoll PR #494).
         ident = await tab.on(event, nav.record)  # pyright: ignore[reportUnknownMemberType]
         stack.push_async_callback(tab.remove_callback, ident)
 

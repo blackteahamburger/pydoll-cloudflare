@@ -41,6 +41,7 @@ def _mock_tab(*, page: bool = True, network: bool = True) -> MagicMock:
         spec=Tab,
         _browser=MagicMock(),
         _connection_handler=MagicMock(),
+        _PAGE_LOAD_EVENT_MAP=Tab._PAGE_LOAD_EVENT_MAP,  # pyright: ignore[reportPrivateUsage]
         page_events_enabled=page,
         network_events_enabled=network,
         page_load_event=PageEvent.DOM_CONTENT_EVENT_FIRED,
@@ -214,7 +215,6 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         tab = _mock_tab()
         del tab.page_load_event
         tab._browser.options.page_load_state = PageLoadState.LOADING
-        tab._PAGE_LOAD_EVENT_MAP = Tab._PAGE_LOAD_EVENT_MAP  # pyright: ignore[reportPrivateUsage]
         with self.assertRaisesRegex(ValueError, "Unsupported PyDoll"):
             await navigate(tab, URL)
         tab.on.assert_not_called()
@@ -316,7 +316,7 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
     def emit(self, event: Event) -> None:
         self.handlers[cast("str", event["method"])](event)
 
-    def execute(self, command: dict[str, object], *, timeout: int) -> Event:
+    def execute(self, command: dict[str, object], *, timeout: int) -> dict[str, object]:
         self.assertGreaterEqual(timeout, 1)
         if command["method"] == "Page.navigate":
             self.visits += 1
@@ -340,7 +340,6 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
     async def test_browser_default_without_tab_override(self) -> None:
         del self.tab.page_load_event
         self.tab._browser.options.page_load_state = PageLoadState.INTERACTIVE
-        self.tab._PAGE_LOAD_EVENT_MAP = Tab._PAGE_LOAD_EVENT_MAP  # pyright: ignore[reportPrivateUsage]
         self.first = _document()
         result = await navigate(self.tab, URL, timeout=1)
         self.assertEqual(result, NavigationResult(URL + "one", 200))

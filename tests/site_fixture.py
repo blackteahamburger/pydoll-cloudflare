@@ -18,7 +18,7 @@ from pydoll.sync import Edge as SyncEdge
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-_Page = tuple[int, dict[str, str], str]
+type _Page = tuple[int, dict[str, str], str]
 
 BINARY = os.environ.get("PYDOLL_TEST_BROWSER", "")
 AsyncBrowser = Edge if "edge" in BINARY.lower() else Chrome

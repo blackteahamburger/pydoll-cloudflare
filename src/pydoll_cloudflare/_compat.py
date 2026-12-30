@@ -1,8 +1,12 @@
-"""Prefer public PyDoll operations and isolate the 3.0.1 fallbacks."""
+"""Prefer public PyDoll operations and isolate the 3.0.1 fallbacks.
+
+The tab disconnect, current-page click and sync runner APIs are proposals.
+See docs/upstream.md for the status of each operation.
+"""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, cast
 
 from pydoll import PageEvent, sync
 
@@ -12,8 +16,6 @@ if TYPE_CHECKING:
 
     from pydoll import Tab
     from pydoll.sync import Tab as SyncTab
-
-T = TypeVar("T")
 
 
 def page_load_event(tab: Tab) -> PageEvent:
@@ -58,7 +60,7 @@ async def click_turnstile(tab: Tab, command_timeout: int) -> None:
     )
 
 
-def run_sync(tab: SyncTab, operation: Coroutine[Any, Any, T]) -> T:
+def run_sync[T](tab: SyncTab, operation: Coroutine[Any, Any, T]) -> T:
     """Run a coroutine on the event loop that owns the tab.
 
     Returns:

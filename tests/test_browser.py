@@ -21,6 +21,7 @@ from site_fixture import BINARY, AsyncBrowser, SyncBrowser, options, site
 from pydoll_cloudflare import ChallengeTimeout, NavigationResult, navigate
 from pydoll_cloudflare.sync import navigate as visit
 
+# PyDoll 3.0.1 only exposes a private hook for the current page.
 CLICK_METHOD = (
     "click_cloudflare_turnstile"
     if hasattr(Tab, "click_cloudflare_turnstile")
@@ -239,6 +240,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         hits: list[int] = []
         seen = asyncio.Event()
 
+        # PyDoll 3.0.1 annotates Tab.on() with raw dict callbacks (PR #494).
         def record(event: dict[str, object]) -> None:
             p = cast("ResponseReceivedEventParams", event["params"])
             # A new-tab subframe can finish loading after we subscribe.

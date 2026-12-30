@@ -6,7 +6,7 @@ tabs and any work on the loaded page.
 
 ## Install
 
-This checkout requires Python 3.11 or newer and PyDoll 3.0.1 through 3.0.x.
+This checkout requires Python 3.12 or newer and PyDoll 3.0.1 through 3.0.x.
 Install it from the source directory.
 
 ```sh
@@ -94,8 +94,8 @@ stops its tasks, and restores the event domains it enabled. It leaves the tab
 open. Wait for application-specific DOM changes separately. A future script
 redirect can still happen after the function returns.
 
-See [PyDoll compatibility and upstream work](docs/upstream.md) for API selection,
-3.0.1 fallbacks, the profile limitation and per-tab settings.
+See [PyDoll compatibility and upstream work](docs/upstream.md) for the 3.0.1
+fallbacks, per-tab settings and known issues.
 
 ## Tests
 
@@ -117,7 +117,22 @@ error. It uses no production keys.
 
 ```sh
 PYDOLL_TEST_TURNSTILE=1 .venv/bin/python -I -B -m unittest discover -s tests -p test_turnstile.py -v
-ruff check
-ruff format --check
-pyright --pythonpath .venv/bin/python
 ```
+
+## Development
+
+Run these checks from the project root. The lockfile pins the same Ruff and
+Pyright versions for local checks and CI. The public API check uses
+`--ignoreexternal` to check this package independently of PyDoll's types.
+
+```sh
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked pyright src tests examples
+uv run --locked pyright --verifytypes pydoll_cloudflare --ignoreexternal
+uv build --no-sources
+```
+
+## License
+
+Released under the [MIT License](LICENSE).
