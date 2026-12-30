@@ -4,14 +4,18 @@ Navigate an existing PyDoll tab, wait for a Cloudflare Challenge Page to be
 replaced, and check the final HTTP status. The caller owns the browser, profile,
 tabs and any work on the loaded page.
 
-## Install
+## Installation
 
-This checkout requires Python 3.12 or newer and PyDoll 3.0.1 through 3.0.x.
-Install it from the source directory.
+Requires Python 3.12 or later. Installing the release candidate also installs
+a compatible version of [PyDoll](https://github.com/autoscrape-labs/pydoll)
+(`>=3.0.1,<3.1`).
 
 ```sh
-python -m pip install .
+python -m pip install pydoll-cloudflare==0.1.0rc1
 ```
+
+The import name is `pydoll_cloudflare`. To install from a local checkout,
+run `python -m pip install .` in the project root.
 
 ## Use an existing tab
 
@@ -40,12 +44,14 @@ def fetch(tab, url):
 
 Use automatic interaction only on pages you have permission to automate.
 Pass `auto_click=False` to leave any interaction to the user or the page.
-The [runnable example](examples/visit.py) opens a visible browser by default
-and accepts `--no-auto-click` for this mode. Use `--browser-arg=FLAG` once per
-Chrome or Edge argument. Keep the `=` before flags that start with a dash.
+The [runnable example](https://github.com/blackteahamburger/pydoll-cloudflare/blob/main/examples/visit.py)
+opens a visible browser by default and accepts `--no-auto-click` for this mode.
+From a local checkout, pass each Chrome or Edge flag with `--browser-arg=FLAG`.
+Keep the `=` before flags that start with a dash.
 
 ```sh
-uv run examples/visit.py --browser-arg=--headless --browser-arg=--window-size=1280,800 https://example.org
+uv run examples/visit.py --browser-arg=--headless \
+  --browser-arg=--window-size=1280,800 https://example.org
 ```
 
 ## Navigation behavior
@@ -94,8 +100,8 @@ stops its tasks, and restores the event domains it enabled. It leaves the tab
 open. Wait for application-specific DOM changes separately. A future script
 redirect can still happen after the function returns.
 
-See [PyDoll compatibility and upstream work](docs/upstream.md) for the 3.0.1
-fallbacks, per-tab settings and known issues.
+See [PyDoll compatibility and upstream work](https://github.com/blackteahamburger/pydoll-cloudflare/blob/main/docs/upstream.md)
+for the 3.0.1 fallbacks, per-tab settings and known issues.
 
 ## Tests
 
@@ -135,4 +141,4 @@ uv build --no-sources
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](https://github.com/blackteahamburger/pydoll-cloudflare/blob/main/LICENSE).
