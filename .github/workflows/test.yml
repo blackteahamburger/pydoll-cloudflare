@@ -1,0 +1,42 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.15", "3.14", "3.13", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: ${{ matrix.python }}
+      - name: Run unit and browser tests
+        run: |
+          test -x "$CHROME_BIN"
+          export PYDOLL_TEST_BROWSER="$CHROME_BIN"
+          uv run --locked --no-editable python -I -B -m unittest discover -s tests -v
+      - name: Check code quality and build once
+        if: strategy.job-index == 0
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+          uv run --no-sync pyright src tests examples
+          uv run --no-sync pyright --verifytypes pydoll_cloudflare --ignoreexternal
+          uv build --no-sources
+      - uses: actions/upload-artifact@v7
+        if: strategy.job-index == 0 && github.event_name == 'workflow_dispatch'
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
