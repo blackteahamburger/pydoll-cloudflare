@@ -40,8 +40,13 @@ def fetch(tab, url):
 
 Use automatic interaction only on pages you have permission to automate.
 Pass `auto_click=False` to leave any interaction to the user or the page.
-The [runnable example](examples/visit.py) opens a visible browser and accepts
-`--no-auto-click` for this mode.
+The [runnable example](examples/visit.py) opens a visible browser by default
+and accepts `--no-auto-click` for this mode. Use `--browser-arg=FLAG` once per
+Chrome or Edge argument. Keep the `=` before flags that start with a dash.
+
+```sh
+uv run examples/visit.py --browser-arg=--headless --browser-arg=--window-size=1280,800 https://example.org
+```
 
 ## Navigation behavior
 

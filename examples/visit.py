@@ -1,4 +1,4 @@
-"""Visit supplied public URLs on one visible tab and print the observed result."""
+"""Visit supplied public URLs in one tab and print the observed result."""
 
 from __future__ import annotations
 
@@ -25,6 +25,13 @@ async def main() -> int:
     parser.add_argument("urls", nargs="+")
     parser.add_argument("--browser", choices=["chrome", "edge"], default="chrome")
     parser.add_argument("--binary")
+    parser.add_argument(
+        "--browser-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="Pass a browser flag, e.g. --browser-arg=--headless (repeatable).",
+    )
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument(
         "--no-auto-click",
@@ -44,6 +51,10 @@ async def main() -> int:
     engine = Edge if args.browser == "edge" else Chrome
     failed = False
     async with engine(options=options) as browser:
+        # PyDoll adds its own default arguments when creating the browser.
+        for arg in cast("list[str]", args.browser_arg):
+            if arg not in options.arguments:
+                options.add_argument(arg)
         tab = await browser.start()
         for url in cast("list[str]", args.urls):
             host = urlsplit(url).hostname
