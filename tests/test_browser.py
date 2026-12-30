@@ -44,6 +44,9 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             AsyncBrowser(options=options(BINARY))
         )
         self.tab = await self.browser.start()
+        # Keep the first local page load outside the short test deadlines.
+        await self.tab.go_to(self.base + "/ok", timeout=12)
+        self.requests.clear()
 
     async def test_documents(self) -> None:
         for path in ("ok", "redirect", "child", "pass", "twice"):
@@ -177,21 +180,19 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             disabled.assert_not_called()
 
     async def test_cancel_inside_handler_and_reuse(self) -> None:
-        started, stopped = asyncio.Event(), asyncio.Event()
+        stopped = asyncio.Event()
 
-        async def wait(*_args: object, **_kwargs: object) -> None:
-            started.set()
+        async def cancel_navigation(*_args: object, **_kwargs: object) -> None:
+            job.cancel()
             try:
                 await asyncio.Event().wait()
             finally:
                 stopped.set()
 
-        with patch.object(self.tab, CLICK_METHOD, side_effect=wait):
+        with patch.object(self.tab, CLICK_METHOD, side_effect=cancel_navigation):
             job = asyncio.create_task(
                 navigate(self.tab, self.base + "/hold", timeout=8)
             )
-            await asyncio.wait_for(started.wait(), 4)
-            job.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await job
             self.assertTrue(stopped.is_set())
@@ -240,19 +241,22 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
         def record(event: dict[str, object]) -> None:
             p = cast("ResponseReceivedEventParams", event["params"])
-            if p["type"] == "Document":
+            # A new-tab subframe can finish loading after we subscribe.
+            if p["type"] == "Document" and p["response"]["url"].startswith(
+                self.base + "/"
+            ):
                 hits.append(p["response"]["status"])
                 seen.set()
 
         ident = await tab.on(NetworkEvent.RESPONSE_RECEIVED, record)  # pyright: ignore[reportUnknownMemberType]
         try:
-            job = asyncio.create_task(navigate(tab, self.base + "/hold", timeout=8))
-            await asyncio.wait_for(seen.wait(), 4)
-            with self.assertRaises(RuntimeError):
-                await navigate(tab, self.base + "/ok", timeout=4)
-            job.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await job
+            async with asyncio.timeout(8), asyncio.TaskGroup() as tasks:
+                job = tasks.create_task(navigate(tab, self.base + "/hold"))
+                await seen.wait()
+                with self.assertRaises(RuntimeError):
+                    await navigate(tab, self.base + "/ok", timeout=4)
+                job.cancel()
+            self.assertTrue(job.cancelled())
             self.assertTrue(tab.page_events_enabled and tab.network_events_enabled)
             await navigate(tab, self.base + "/ok", timeout=4)
             self.assertEqual(hits, [403, 200])
@@ -263,16 +267,19 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_load_state_is_captured_for_each_navigation(self) -> None:
         other = await self.browser.new_tab()
-        slow = asyncio.create_task(navigate(self.tab, self.base + "/image", timeout=9))
-        try:
-            self.assertTrue(await asyncio.to_thread(self.requested.wait, 3))
-            self.browser.options.page_load_state = PageLoadState.INTERACTIVE
-            early = await navigate(other, self.base + "/image", timeout=3)
-            self.assertEqual(early.status_code, 200)
-            self.assertFalse(slow.done())
-        finally:
-            self.release.set()
-        self.assertEqual((await slow).status_code, 200)
+        async with asyncio.TaskGroup() as tasks:
+            slow = tasks.create_task(
+                navigate(self.tab, self.base + "/image", timeout=9)
+            )
+            try:
+                self.assertTrue(await asyncio.to_thread(self.requested.wait, 3))
+                self.browser.options.page_load_state = PageLoadState.INTERACTIVE
+                early = await navigate(other, self.base + "/image", timeout=3)
+                self.assertEqual(early.status_code, 200)
+                self.assertFalse(slow.done())
+            finally:
+                self.release.set()
+        self.assertEqual(slow.result().status_code, 200)
         self.assertEqual(
             self.browser.options.page_load_state, PageLoadState.INTERACTIVE
         )
@@ -301,6 +308,7 @@ class SyncTests(unittest.TestCase):
         self.base, self.requested, self.release = self.enterContext(site())
         self.browser = self.enterContext(SyncBrowser(options=options(BINARY)))
         self.tab = self.browser.start()
+        self.tab.go_to(self.base + "/ok", timeout=12)
 
     def test_blocking_navigation(self) -> None:
         for path in ("ok", "redirect", "child", "pass", "twice"):

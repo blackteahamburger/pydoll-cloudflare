@@ -45,6 +45,8 @@ def options(binary: str, *, test_widget: bool = False) -> ChromiumOptions:
         "--disable-component-update",
         "--disable-sync",
         rules,
+        # Avoid background requests from the built-in new tab page.
+        "about:blank",
     ):
         if arg not in opts.arguments:
             opts.add_argument(arg)
