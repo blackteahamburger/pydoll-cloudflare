@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from functools import partial
+from http import HTTPStatus
 
 from pydoll import Tab
 from pydoll.commands import PageCommands
@@ -16,7 +17,8 @@ from pydoll.exceptions import (
 from pydoll.protocol.page.types import Frame
 
 from ._compat import click_turnstile, page_load_event, watch_disconnect
-from ._core import Navigation, NavigationResult, reserve
+from ._core import Navigation, NavigationResult, reserve, stop_tasks
+from ._embedded import handle_form
 
 
 async def _disable(
@@ -58,45 +60,69 @@ async def _frame(tab: Tab, nav: Navigation) -> Frame:
     return tree["result"]["frameTree"]["frame"]
 
 
-async def _stop(*tasks: asyncio.Task[None] | None) -> None:
-    active = [task for task in tasks if task is not None]
-    for task in active:
-        task.cancel()
-    await asyncio.gather(*active, return_exceptions=True)
+async def _wait(
+    tab: Tab,
+    nav: Navigation,
+    *,
+    auto_click: bool,
+    turnstile_response_selector: str | None,
+) -> NavigationResult:
+    # A fragment change has no new load event. An explicit selector still
+    # applies to the current document without starting a second navigation.
+    ready = not nav.initial
+    if ready:
+        nav.result = NavigationResult(await tab.current_url(), None)
+        if turnstile_response_selector is None:
+            return nav.result
+        nav.loader = (await _frame(tab, nav))["loaderId"]
 
-
-async def _wait(tab: Tab, nav: Navigation, *, auto_click: bool) -> NavigationResult:
     disconnected = asyncio.create_task(watch_disconnect(tab))
     disconnected.add_done_callback(nav.queue.put_nowait)
     action: asyncio.Task[None] | None = None
     try:
         while True:
+            if (
+                ready
+                and action is None
+                and (nav.result is not None or auto_click)
+                and nav.matches(await _frame(tab, nav))
+            ):
+                if (
+                    nav.result is not None
+                    and nav.result.status_code is not None
+                    and nav.result.status_code >= HTTPStatus.BAD_REQUEST
+                ):
+                    return nav.result
+
+                # A marked document must be replaced. A normal form can
+                # become ready in place, without a second navigation.
+                operation = (
+                    click_turnstile(tab, nav.command_timeout)
+                    if nav.result is None
+                    else handle_form(
+                        tab, nav, turnstile_response_selector, auto_click=auto_click
+                    )
+                )
+                action = asyncio.create_task(operation)
+                action.add_done_callback(nav.queue.put_nowait)
+
             event = await nav.queue.get()
             if isinstance(event, asyncio.Task):
                 # A replaced document's completion may still be in the queue.
                 if event is disconnected or event is action:
                     event.result()
+                    if nav.result is not None and nav.matches(await _frame(tab, nav)):
+                        return nav.result
                 continue
 
             previous = nav.loader
             ready = nav.accept(event)
             if previous != nav.loader:
-                await _stop(action)
+                await stop_tasks(action)
                 action = None
-            if not ready:
-                continue
-            if nav.result is None and (not auto_click or action is not None):
-                continue
-            if not nav.matches(await _frame(tab, nav)):
-                continue
-            if nav.result is not None:
-                return nav.result
-
-            # Keep the task even after completion to handle each document once.
-            action = asyncio.create_task(click_turnstile(tab, nav.command_timeout))
-            action.add_done_callback(nav.queue.put_nowait)
+                nav.waiting_for_form = False
     finally:
-        await _stop(action, disconnected)
+        await stop_tasks(action, disconnected)
 
 
 async def navigate(
@@ -106,24 +132,37 @@ async def navigate(
     timeout: float = 60,  # ruff: ignore[async-function-with-timeout]
     raise_for_status: bool = True,
     auto_click: bool = True,
+    turnstile_response_selector: str | None = None,
 ) -> NavigationResult:
-    """Wait for the final unmarked main document at the tab's PyDoll load state.
+    """Wait for the final document and any applicable Turnstile response.
 
     Args:
         tab: A PyDoll tab reserved for this operation.
         url: Absolute HTTP(S) address.
         timeout: Shared deadline in seconds for navigation and interaction.
         raise_for_status: Apply PyDoll's HTTP status check to the final response.
-        auto_click: Start PyDoll's handler once per ready, marked main document.
-            Set to False to leave interaction to the user or the page.
+        auto_click: Let PyDoll try a checkbox on a marked document or a single
+            embedded Turnstile widget. False keeps both waits passive.
+        turnstile_response_selector: CSS selector for one required response input.
+            By default, detect a single standard widget at document readiness.
+            Provide a selector for a late input or a page with multiple forms.
 
     Returns:
         The final URL, HTTP status and whether a Challenge Page was seen.
 
-    Invalid arguments raise ValueError. A timeout raises ChallengeTimeout while
-    waiting for a replacement, or PyDoll's WaitTimeout otherwise. HTTP and
-    navigation errors use PyDoll's exceptions. Cleanup can outlast the deadline.
+    Raises:
+        ValueError: A navigation argument is invalid or the selector is ambiguous.
+
+    A timeout raises ChallengeTimeout while waiting for a replacement, or
+    PyDoll's WaitTimeout otherwise. HTTP and navigation errors use PyDoll's
+    exceptions. Cleanup can outlast the deadline.
     """
+    if (
+        turnstile_response_selector is not None
+        and not turnstile_response_selector.strip()
+    ):
+        msg = "turnstile_response_selector cannot be empty"
+        raise ValueError(msg)
     nav = Navigation(url, timeout, page_load_event(tab))
     async with AsyncExitStack() as stack:
         stack.enter_context(reserve(tab))
@@ -133,9 +172,13 @@ async def navigate(
                 reply = await tab.execute_command(
                     PageCommands.navigate(url), timeout=nav.command_timeout
                 )
-                if not nav.start(reply["result"]):
-                    return NavigationResult(await tab.current_url(), None)
-                result = await _wait(tab, nav, auto_click=auto_click)
+                nav.start(reply["result"])
+                result = await _wait(
+                    tab,
+                    nav,
+                    auto_click=auto_click,
+                    turnstile_response_selector=turnstile_response_selector,
+                )
         except (TimeoutError, CommandExecutionTimeout) as exc:
             raise nav.expired() from exc
     if raise_for_status:

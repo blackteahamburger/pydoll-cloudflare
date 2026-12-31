@@ -81,6 +81,84 @@ def _pages(*, test_widget: bool) -> dict[str, _Page]:
     ok: _Page = (200, {}, "<title>OK</title><main>Welcome</main>")
     pages: dict[str, _Page] = {
         "/ok": ok,
+        "/form": (
+            200,
+            {},
+            """<!doctype html><title>Form</title>
+            <form id="first"><input type="hidden" name="cf-turnstile-response"
+                value="ready"></form>
+            <form id="second"><input type="hidden" name="custom"></form>""",
+        ),
+        "/pending-form": (
+            200,
+            {},
+            (
+                '<form><div class="cf-turnstile">'
+                '<input type="hidden" name="cf-turnstile-response"></div></form>'
+            ),
+        ),
+        "/two-forms": (
+            200,
+            {},
+            """<form id="first"><div class="cf-turnstile">
+            <input type="hidden" name="cf-turnstile-response" value="ready">
+            </div></form>
+            <form id="second"><div class="cf-turnstile">
+            <input type="hidden" name="cf-turnstile-response"></div></form>
+            <script>setTimeout(() => {
+                document.querySelector('#second input').value = 'ready'
+                document.title = 'Second ready'
+            }, 400)</script>""",
+        ),
+        "/late-input": (
+            200,
+            {},
+            """<form><div class="cf-turnstile"></div></form>
+            <script>
+            setTimeout(() => {
+                const input = document.createElement('input')
+                input.type = 'hidden'
+                input.name = 'cf-turnstile-response'
+                document.querySelector('.cf-turnstile').append(input)
+                setTimeout(() => {input.value = 'ready'; document.title = 'Ready'}, 100)
+            }, 100)
+            </script>""",
+        ),
+        "/late-form": (
+            200,
+            {},
+            """<title>No form yet</title>
+            <script>setTimeout(() => {
+                const input = document.createElement('input')
+                input.name = 'custom'
+                input.value = 'ready'
+                document.body.append(input)
+                document.title = 'Ready'
+            }, 300)</script>""",
+        ),
+        "/on-submit": (
+            200,
+            {},
+            (
+                '<div class="cf-turnstile" data-execution="execute">'
+                '<input type="hidden" name="cf-turnstile-response"></div>'
+            ),
+        ),
+        "/custom-name": (
+            200,
+            {},
+            """<div class="cf-turnstile" data-response-field-name="custom">
+            <input type="hidden" name="custom"></div>
+            <script>setTimeout(() => {
+                document.querySelector('input').value = 'ready'
+                document.title = 'Ready'
+            }, 350)</script>""",
+        ),
+        "/no-field": (
+            200,
+            {},
+            '<div class="cf-turnstile" data-response-field="false"></div>',
+        ),
         "/deferred": ok,
         "/no-content": (204, {}, ""),
         "/favicon.ico": (204, {}, ""),
@@ -151,6 +229,15 @@ def _pages(*, test_widget: bool) -> dict[str, _Page]:
             hold + "<script>setTimeout(()=>location.replace('/widget'),600)</script>",
         )
         pages["/embedded"] = (200, {}, _widget("/embedded"))
+        for path in ("/interactive-form", "/automatic-form", "/failed-form"):
+            key_path = {
+                "/automatic-form": "/automatic",
+                "/failed-form": "/rejected",
+            }.get(path, "/widget")
+            body = _widget(key_path).replace(
+                "location.replace('/ok')", "document.title = 'Ready'"
+            )
+            pages[path] = (200, {}, body)
         for path in ("/widget", "/widget404", "/automatic", "/rejected"):
             pages[path] = (403, marked, _widget(path))
     return pages

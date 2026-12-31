@@ -1,8 +1,8 @@
 # pydoll-cloudflare
 
-Navigate an existing PyDoll tab, wait for a Cloudflare Challenge Page to be
-replaced, and check the final HTTP status. The caller owns the browser, profile,
-tabs and any work on the loaded page.
+Navigate an existing PyDoll tab, wait for Cloudflare Challenge Pages or embedded
+Turnstile forms, and check the final HTTP status. The caller owns the browser,
+profile, tabs and any work on the loaded page.
 
 ## Installation
 
@@ -15,7 +15,10 @@ python -m pip install pydoll-cloudflare==0.1.0rc1
 ```
 
 The import name is `pydoll_cloudflare`. To install from a local checkout,
-run `python -m pip install .` in the project root.
+run `python -m pip install .` in the project root. The checkout pins the
+published `pydoll-python==3.0.1` because it uses private tab methods.
+Embedded form handling and `turnstile_response_selector` require this checkout.
+The published 0.1.0rc1 handles marked Challenge Pages only.
 
 ## Use an existing tab
 
@@ -56,7 +59,7 @@ uv run examples/visit.py --browser-arg=--headless \
 
 ## Navigation behavior
 
-`navigate(tab, url, *, timeout=60, raise_for_status=True, auto_click=True)`
+`navigate(tab, url, *, timeout=60, raise_for_status=True, auto_click=True, turnstile_response_selector=None)`
 
 - Supply an absolute HTTP(S) URL. Reserve the tab for this visit. Different
   tabs can navigate concurrently.
@@ -68,31 +71,66 @@ uv run examples/visit.py --browser-arg=--headless \
 - By default, PyDoll checks the final HTTP status. Set `raise_for_status=False`
   to inspect error responses and optionally call `result.raise_for_status()` later.
 
-Only a main document with the [Cloudflare response header](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
-`cf-mitigated: challenge` triggers the challenge flow. An ordinary 403, a child
-frame, a fetch request or an embedded form on an unmarked page cannot trigger
-the handler.
+### Challenge Pages
 
-When a marked document is ready, PyDoll starts looking for a checkbox immediately.
-One handler runs per marked document. If the page navigates, the old handler is
-cancelled and drained before the next one can start. The library never reloads
-a document to trigger interaction. A completed click still requires a new,
-unmarked document before the visit can succeed.
+A main document with the [Cloudflare response header](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
+`cf-mitigated: challenge` requires a replacement. At the configured load event,
+PyDoll can look for a checkbox immediately. The visit continues until an
+unmarked main document arrives, even if a click finishes earlier. Child frames
+and subresource responses cannot mark the visit as challenged. Unmarked HTTP
+errors go straight to the status check.
+
+### Embedded forms
+
+An ordinary HTTP 200 page can contain a Turnstile form. Both versions of
+`navigate()` detect a single standard `.cf-turnstile` placeholder or
+`input[name="cf-turnstile-response"]` at the tab's load event. A placeholder
+can appear before its input. Pages without either marker incur no polling
+delay. Automatic detection skips multiple widgets, custom field names and
+[widgets configured](https://developers.cloudflare.com/turnstile/get-started/client-side-rendering/widget-configurations/)
+to run only on submission or to omit the response field.
+
+For a form inserted later, a custom field name or multiple forms, pass a CSS
+selector for one required response input. The selector determines which
+field must become nonempty. PyDoll 3.0.1 searches the whole page for a
+checkbox, so the library never forwards this selector to its click handler.
+The example accepts the same selector via `--turnstile-response-selector`.
+
+```python
+result = await navigate(
+    tab,
+    url,
+    turnstile_response_selector='form#download input[name="cf-turnstile-response"]',
+)
+```
+
+By default, PyDoll can try the checkbox once on an unambiguous widget.
+When multiple widgets are present, the selector scopes the wait and PyDoll
+leaves interaction to the page or the user. `auto_click=False` also keeps
+both kinds of navigation passive. A populated field ends the wait immediately.
+The value stays on the page. Only the [server's validation](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/)
+can confirm acceptance.
+
+The library never submits a form or reloads a page. If a document is replaced
+while waiting, the old tasks stop before the next interaction begins. All waits
+share the original navigation deadline.
 
 ## Results and errors
 
 `NavigationResult` is immutable. Its `url` and `status_code` describe the final
 HTTP response. A same-document navigation such as a fragment change returns
-the tab's current URL and `status_code=None`. The `challenged` flag records
-whether any marked document appeared. It cannot tell you whether a click occurred.
+the tab's current URL and `status_code=None`. By default it skips widget
+detection. An explicit selector still waits in the existing document.
+The `challenged` flag records whether any marked document appeared. It cannot
+tell you whether a click occurred or an embedded form was present.
 
 | Condition | Exception |
 | --- | --- |
 | A marked document still needs a replacement at the deadline | `ChallengeTimeout`, a subclass of PyDoll's `WaitTimeout` |
-| The navigation or an unmarked document takes too long | `WaitTimeout` |
+| Navigation, document loading or a form response takes too long | `WaitTimeout` |
 | The final response fails the requested HTTP check | `HTTPError` |
 | Navigation fails, the renderer crashes or the connection closes | PyDoll's `NavigationError`, `TargetCrashed` or `ConnectionException` |
-| Invalid URL, timeout or unsupported load state | `ValueError` |
+| Invalid URL, timeout, load state or selector, including multiple matches | `ValueError` |
 | Another visit is already using the same tab object | `RuntimeError` |
 
 Cancellation propagates after cleanup. The library removes its own listeners,
@@ -101,7 +139,7 @@ open. Wait for application-specific DOM changes separately. A future script
 redirect can still happen after the function returns.
 
 See [PyDoll compatibility and upstream work](https://github.com/blackteahamburger/pydoll-cloudflare/blob/main/docs/upstream.md)
-for the 3.0.1 fallbacks, per-tab settings and known issues.
+for the 3.0.1 implementation, load settings and known issues.
 
 ## Tests
 
@@ -117,9 +155,10 @@ export PYDOLL_TEST_BROWSER=/usr/bin/google-chrome-stable
 ```
 
 The optional online suite loads [Cloudflare's official dummy widgets](https://developers.cloudflare.com/turnstile/troubleshooting/testing/)
-on the same local server. It checks passive waiting, interaction after a second
-marked document, rejection, a six-second delay before insertion and a final HTTP
-error. It uses no production keys.
+on the same local server. It checks automatic, interactive and rejected widgets
+on ordinary forms and marked documents. It also covers a second challenge,
+a six-second delay before insertion and a final HTTP error. The tests use no
+production keys.
 
 ```sh
 PYDOLL_TEST_TURNSTILE=1 .venv/bin/python -I -B -m unittest discover -s tests -p test_turnstile.py -v

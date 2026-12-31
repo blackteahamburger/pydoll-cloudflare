@@ -1,34 +1,19 @@
 # PyDoll compatibility
 
-The package supports `pydoll-python>=3.0.1,<3.1` and has been tested against
-3.0.1. Version 3.0.0 lacks `TargetCrashed`. Recheck the private API calls in
-[`_compat.py`](../src/pydoll_cloudflare/_compat.py) before widening the range.
-
-## API selection
-
-The adapter checks for each operation independently. PyDoll 3.0.1 uses all
-four fallbacks and works without local patches. The last three APIs in the
-table are local proposals tested alongside the per-tab load event.
-
-| Operation | Preferred public API | PyDoll 3.0.1 fallback |
-| --- | --- | --- |
-| Resolve the load event | `tab.page_load_event` ([PR #490](https://github.com/autoscrape-labs/pydoll/pull/490)) | Read the tab's existing event map and the browser setting |
-| Observe connection loss | `await tab.wait_disconnected()` | Await the same signal on the tab's connection |
-| Interact with the loaded page | `await tab.click_cloudflare_turnstile(timeout=...)` | Call the existing private handler with its unused event argument |
-| Run on the sync tab's loop | `pydoll.sync.run_sync(operation)` | `tab._run(operation)` |
+The checkout uses the published `pydoll-python==3.0.1`. This version provides
+`TargetCrashed` and the four private hooks used for navigation. Recheck
+[`_compat.py`](../src/pydoll_cloudflare/_compat.py) before upgrading PyDoll.
 
 ## Which load event applies?
 
-The library captures the event once for each navigation. With the proposed
-API, `tab.page_load_state` follows the browser's current setting by default.
-An explicit override affects one tab. Setting it to `None` restores inheritance.
-The same behavior applies to the sync API.
-
-PyDoll 3.0.1 only exposes the option on the browser. The adapter reads the
+The library reads the tab's effective setting once per visit. PyDoll 3.0.1
+only exposes this option on the browser. The adapter reads the
 same [event map and setting as PyDoll](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/browser/tab.py#L2187-L2198)
 through the tab, without mutating either. The default is `COMPLETE`.
 `PageLoadState.LOADING` has no completion event in that map. The library
 raises `ValueError` before registering any listeners.
+[PyDoll PR #490](https://github.com/autoscrape-labs/pydoll/pull/490) proposes
+a per-tab setting. The adapter uses only the released implementation.
 
 ## Why use CDP for the visit?
 
@@ -57,10 +42,8 @@ loaded left it waiting until an external 350 ms timeout fired, even with a
 starts an async callback in a separate task. In a cancellation test, that
 callback continued after the tab had already been reused.
 
-The public current-page action starts immediately. It finishes when the
-browser click completes and raises `WaitTimeout` if the control is unavailable.
-A new main document without the challenge marker is still required before
-navigation can succeed.
+A marked Challenge Page needs a replacement main document. A form on an
+unmarked page can become ready in the original document.
 
 On PyDoll 3.0.1, the adapter calls the [current-page handler](https://github.com/autoscrape-labs/pydoll/blob/3.0.1/pydoll/browser/tab.py#L2311-L2342)
 in a task owned by the visit. The handler can poll for a widget that appears
@@ -68,11 +51,18 @@ later. Its default five-second limit would miss the delayed test widget.
 The adapter passes the navigation budget to PyDoll and the outer deadline
 bounds the whole visit, including fractional seconds and repeated documents.
 
+For embedded forms, the library waits for a nonempty response field with
+`Tab.wait_for_script()`. It stops the checkbox search if the page fills the
+field first. The current click handler searches the whole page and accepts no
+selector. When several widgets are detected, `turnstile_response_selector`
+limits the response wait and the library leaves the click to the user. Only
+the field's readiness is returned from the page.
+
 The 3.0.1 handler returns `None` both after a click and when nothing appears.
 It also catches errors such as a lost connection or a renderer crash.
 The library therefore observes document responses, disconnection and crash
-events independently. The sync entry point also uses the same loop as the
-tab. Use the async entry point when already running on that loop.
+events independently. The sync entry point uses `tab._run()` to stay on the
+tab's loop. Use the async entry point when already running on that loop.
 
 ## Other issues reproduced in PyDoll 3.0.1
 

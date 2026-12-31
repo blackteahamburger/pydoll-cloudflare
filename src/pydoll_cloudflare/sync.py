@@ -16,6 +16,7 @@ def navigate(
     timeout: float = 60,
     raise_for_status: bool = True,
     auto_click: bool = True,
+    turnstile_response_selector: str | None = None,
 ) -> NavigationResult:
     """Run pydoll_cloudflare.navigate on a pydoll.sync.Tab.
 
@@ -30,5 +31,6 @@ def navigate(
             timeout=timeout,
             raise_for_status=raise_for_status,
             auto_click=auto_click,
+            turnstile_response_selector=turnstile_response_selector,
         ),
     )

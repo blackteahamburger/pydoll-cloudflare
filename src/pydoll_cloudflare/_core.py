@@ -84,6 +84,14 @@ def reserve(tab: object) -> Generator[None, None, None]:
             _busy.remove(key)
 
 
+async def stop_tasks(*tasks: asyncio.Task[None] | None) -> None:
+    """Cancel and drain all owned tasks, including any that already finished."""
+    active = [task for task in tasks if task is not None]
+    for task in active:
+        task.cancel()
+    await asyncio.gather(*active, return_exceptions=True)
+
+
 class Navigation:
     """Match main-frame responses to the requested load and its replacements."""
 
@@ -118,6 +126,7 @@ class Navigation:
         self.ready_at = -1.0
         self.response_at = -1.0
         self.challenged = False
+        self.waiting_for_form = False
         self.result: NavigationResult | None = None
 
     def expired(self) -> WaitTimeout:
@@ -130,15 +139,16 @@ class Navigation:
             return ChallengeTimeout(
                 "No replacement document arrived before the challenge deadline"
             )
+        if self.waiting_for_form:
+            return WaitTimeout(
+                "The Turnstile form did not become ready before the navigation deadline"
+            )
         return WaitTimeout(
             "Document did not become ready before the navigation deadline"
         )
 
-    def start(self, reply: NavigateResult) -> bool:
+    def start(self, reply: NavigateResult) -> None:
         """Read the target frame and initial loader from Page.navigate.
-
-        Returns:
-            Whether the navigation started a new document.
 
         Raises:
             NavigationError: The browser rejected the navigation or began a download.
@@ -149,7 +159,6 @@ class Navigation:
             raise NavigationError(self.url, "File download instead of a document")
         self.frame = reply["frameId"]
         self.initial = reply.get("loaderId", "")
-        return bool(self.initial)
 
     def record(self, event: Event) -> None:
         """Keep subresources out of the queue even while Page.navigate is pending."""

@@ -39,6 +39,11 @@ async def main() -> int:
         action="store_false",
         help="Wait for the user or the page to complete any interaction",
     )
+    parser.add_argument(
+        "--turnstile-response-selector",
+        metavar="CSS",
+        help="Wait for this Turnstile response input on each loaded page.",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
     logging.getLogger("pydoll_cloudflare").setLevel(logging.INFO)
@@ -61,7 +66,11 @@ async def main() -> int:
             print(f"Opening {host}", flush=True)
             try:
                 result = await navigate(
-                    tab, url, timeout=args.timeout, auto_click=args.auto_click
+                    tab,
+                    url,
+                    timeout=args.timeout,
+                    auto_click=args.auto_click,
+                    turnstile_response_selector=args.turnstile_response_selector,
                 )
                 print(
                     f"{result.status_code}  {await tab.title()}  "

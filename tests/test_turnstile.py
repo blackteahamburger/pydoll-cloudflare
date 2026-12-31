@@ -3,7 +3,7 @@
 import os
 import unittest
 
-from pydoll.exceptions import HTTPError
+from pydoll.exceptions import HTTPError, WaitTimeout
 from site_fixture import BINARY, AsyncBrowser, SyncBrowser, options, site
 
 from pydoll_cloudflare import ChallengeTimeout, NavigationResult, navigate
@@ -28,6 +28,30 @@ class WidgetTests(unittest.IsolatedAsyncioTestCase):
             AsyncBrowser(options=options(BINARY, test_widget=True))
         )
         self.tab = await browser.start()
+
+    async def test_automatic_form_succeeds_without_click(self) -> None:
+        url = self.base + "/automatic-form"
+        result = await navigate(self.tab, url, timeout=20, auto_click=False)
+        self.assertEqual(result, NavigationResult(url, 200))
+        self.assertEqual(await self.tab.title(), "Ready")
+        self.assertEqual(self.requests, ["/automatic-form"])
+
+    async def test_rejected_form_never_reports_success(self) -> None:
+        with self.assertRaises(WaitTimeout) as raised:
+            await navigate(self.tab, self.base + "/failed-form", timeout=6)
+        self.assertNotIsInstance(raised.exception, ChallengeTimeout)
+        await self.tab.wait_for_script("document.title === 'Rejected'", timeout=15)
+
+    async def test_interactive_form_uses_one_navigation(self) -> None:
+        url = self.base + "/interactive-form"
+        with self.assertRaises(WaitTimeout) as raised:
+            await navigate(self.tab, url, timeout=3, auto_click=False)
+        self.assertNotIsInstance(raised.exception, ChallengeTimeout)
+        self.requests.clear()
+        result = await navigate(self.tab, url, timeout=20)
+        self.assertEqual(result, NavigationResult(url, 200))
+        self.assertEqual(await self.tab.title(), "Ready")
+        self.assertEqual(self.requests, ["/interactive-form"])
 
     async def test_interaction_and_passive_control(self) -> None:
         # With the forced-interaction key the page should stay put unaided.
@@ -69,13 +93,24 @@ class WidgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             result, NavigationResult(self.base + "/ok", 200, challenged=True)
         )
+        self.requests.clear()
         result = await navigate(self.tab, self.base + "/embedded", timeout=20)
-        self.assertEqual(result, NavigationResult(self.base + "/embedded", 200))
+        self.assertEqual(result, NavigationResult(self.base + "/ok", 200))
+        self.assertEqual(self.requests, ["/embedded", "/ok"])
 
 
 @unittest.skipUnless(ENABLED, REASON)
 class BlockingWidgetTests(unittest.TestCase):
     """Exercise the sync entry point with a late widget."""
+
+    def test_blocking_interactive_form(self) -> None:
+        base, *_ = self.enterContext(site(test_widget=True))
+        url = base + "/interactive-form"
+        with SyncBrowser(options=options(BINARY, test_widget=True)) as browser:
+            tab = browser.start()
+            result = visit(tab, url, timeout=20)
+            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(tab.title(), "Ready")
 
     def test_late_interaction_then_http_error(self) -> None:
         requests: list[str] = []

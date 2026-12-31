@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
-from pydoll import NetworkEvent, Tab
+from pydoll import NetworkEvent
 from pydoll.constants import PageLoadState
 from pydoll.exceptions import (
     ConnectionException,
@@ -22,19 +22,15 @@ from pydoll_cloudflare import ChallengeTimeout, NavigationResult, navigate
 from pydoll_cloudflare.sync import navigate as visit
 
 # PyDoll 3.0.1 only exposes a private hook for the current page.
-CLICK_METHOD = (
-    "click_cloudflare_turnstile"
-    if hasattr(Tab, "click_cloudflare_turnstile")
-    else "_handle_cloudflare_turnstile"
-)
+CLICK_METHOD = "_handle_cloudflare_turnstile"
 
 if TYPE_CHECKING:
     from pydoll.protocol.network.events import ResponseReceivedEventParams
 
 
 @unittest.skipUnless(BINARY, "set PYDOLL_TEST_BROWSER to a Chrome or Edge executable")
-class AsyncTests(unittest.IsolatedAsyncioTestCase):
-    """Exercise the event loop and concurrent visits in a real browser."""
+class _BrowserTestCase(unittest.IsolatedAsyncioTestCase):
+    """Run each asynchronous test with its own browser and local server."""
 
     async def asyncSetUp(self) -> None:
         self.requests: list[str] = []
@@ -48,6 +44,170 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         # Keep the first local page load outside the short test deadlines.
         await self.tab.go_to(self.base + "/ok", timeout=12)
         self.requests.clear()
+
+
+class EmbeddedTests(_BrowserTestCase):
+    """Exercise form readiness without external scripts."""
+
+    async def test_embedded_form(self) -> None:
+        url = self.base + "/form"
+        with patch.object(self.tab, CLICK_METHOD) as handler:
+            result = await navigate(self.tab, url, timeout=5)
+            self.assertEqual(result, NavigationResult(url, 200))
+            with self.assertRaises(WaitTimeout):
+                await navigate(
+                    self.tab,
+                    url,
+                    turnstile_response_selector="#second input",
+                    timeout=0.3,
+                )
+            handler.assert_not_called()
+        self.assertFalse(
+            self.tab.page_events_enabled or self.tab.network_events_enabled
+        )
+
+    async def test_fragment_honors_an_explicit_selector_without_reloading(self) -> None:
+        url = self.base + "/form"
+        await navigate(self.tab, url, timeout=3)
+        with self.assertRaises(WaitTimeout):
+            await navigate(
+                self.tab,
+                url + "#second",
+                turnstile_response_selector="#second input",
+                timeout=0.3,
+            )
+        self.assertEqual(
+            await navigate(
+                self.tab,
+                url + "#first",
+                turnstile_response_selector="#first input",
+                timeout=3,
+            ),
+            NavigationResult(url + "#first", None),
+        )
+        self.assertEqual(self.requests, ["/form"])
+
+    async def test_one_form_click_waits_for_the_field(self) -> None:
+        clicked = asyncio.Event()
+        url = self.base + "/pending-form"
+
+        def mark_click(*_args: object, **_kwargs: object) -> None:
+            clicked.set()
+
+        with patch.object(self.tab, CLICK_METHOD, side_effect=mark_click) as handler:
+            task = asyncio.create_task(navigate(self.tab, url, timeout=5))
+            await asyncio.wait_for(clicked.wait(), 3)
+            self.assertFalse(task.done())
+            await self.tab.execute_script(
+                "document.querySelector('input').value='ready'"
+            )
+            self.assertEqual(await task, NavigationResult(url, 200))
+            handler.assert_awaited_once()
+        self.assertEqual(self.requests, ["/pending-form"])
+
+    async def test_automatic_detection_with_a_late_input(self) -> None:
+        # The app uses DOMContentLoaded. The placeholder is present at that point.
+        self.browser.options.page_load_state = PageLoadState.INTERACTIVE
+        with patch.object(self.tab, CLICK_METHOD) as handler:
+            url = self.base + "/late-input"
+            result = await navigate(self.tab, url, timeout=3, auto_click=False)
+            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(await self.tab.title(), "Ready")
+            handler.assert_not_called()
+
+    async def test_explicit_selector_waits_for_a_late_form(self) -> None:
+        url = self.base + "/late-form"
+        result = await navigate(
+            self.tab, url, timeout=4, turnstile_response_selector='input[name="custom"]'
+        )
+        self.assertEqual(result, NavigationResult(url, 200))
+        self.assertEqual(await self.tab.title(), "Ready")
+
+    async def test_multi_widget_page_never_clicks_the_wrong_form(self) -> None:
+        url = self.base + "/two-forms"
+        with patch.object(self.tab, CLICK_METHOD) as handler:
+            await navigate(self.tab, url, timeout=3)
+            with self.assertRaisesRegex(ValueError, "single response field"):
+                await navigate(
+                    self.tab, url, timeout=3, turnstile_response_selector="form input"
+                )
+            result = await navigate(
+                self.tab, url, timeout=3, turnstile_response_selector="#second input"
+            )
+            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(await self.tab.title(), "Second ready")
+            handler.assert_not_called()
+
+    async def test_widgets_without_a_page_load_response(self) -> None:
+        with patch.object(self.tab, CLICK_METHOD) as handler:
+            for path in ("on-submit", "no-field", "custom-name"):
+                url = f"{self.base}/{path}"
+                self.assertEqual(
+                    await navigate(self.tab, url, timeout=2), NavigationResult(url, 200)
+                )
+            handler.assert_not_called()
+
+    async def test_custom_field_name_and_invalid_selectors(self) -> None:
+        url = self.base + "/custom-name"
+        with patch.object(self.tab, CLICK_METHOD) as handler:
+            result = await navigate(
+                self.tab,
+                url,
+                timeout=3,
+                turnstile_response_selector='input[name="custom"]',
+            )
+            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(await self.tab.title(), "Ready")
+            handler.assert_awaited_once()
+            for selector in ("div", "input[=bad]"):
+                with (
+                    self.subTest(selector=selector),
+                    self.assertRaisesRegex(ValueError, "turnstile_response_selector"),
+                ):
+                    await navigate(
+                        self.tab, url, timeout=3, turnstile_response_selector=selector
+                    )
+            handler.assert_awaited_once()
+
+    async def test_unmarked_error_precedes_required_form(self) -> None:
+        url = self.base + "/403"
+        with self.assertRaises(HTTPError):
+            await navigate(
+                self.tab, url, timeout=3, turnstile_response_selector="#missing"
+            )
+        result = await navigate(
+            self.tab,
+            url,
+            timeout=3,
+            turnstile_response_selector="#missing",
+            raise_for_status=False,
+        )
+        self.assertEqual(result, NavigationResult(url, 403))
+
+    async def test_form_wait_interrupted_by_a_replacement(self) -> None:
+        url = self.base + "/pending-form"
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def hold(*_a: object, **_kw: object) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        with patch.object(self.tab, CLICK_METHOD, side_effect=hold) as handler:
+            task = asyncio.create_task(navigate(self.tab, url, timeout=6))
+            await asyncio.wait_for(started.wait(), 3)
+            await self.tab.execute_script("location.replace('/ok')")
+            self.assertEqual(await task, NavigationResult(self.base + "/ok", 200))
+            handler.assert_awaited_once()
+            self.assertTrue(stopped.is_set())
+        self.assertEqual(self.requests, ["/pending-form", "/ok"])
+
+
+class AsyncTests(_BrowserTestCase):
+    """Exercise the event loop and concurrent visits in a real browser."""
 
     async def test_documents(self) -> None:
         for path in ("ok", "redirect", "child", "pass", "twice"):
@@ -311,6 +471,15 @@ class SyncTests(unittest.TestCase):
         self.browser = self.enterContext(SyncBrowser(options=options(BINARY)))
         self.tab = self.browser.start()
         self.tab.go_to(self.base + "/ok", timeout=12)
+
+    def test_embedded_form(self) -> None:
+        url = self.base + "/form"
+        self.assertEqual(visit(self.tab, url, timeout=5), NavigationResult(url, 200))
+        with self.assertRaises(WaitTimeout):
+            visit(
+                self.tab, url, turnstile_response_selector="#second input", timeout=0.3
+            )
+        self.assertEqual(self.tab.current_url(), url)
 
     def test_blocking_navigation(self) -> None:
         for path in ("ok", "redirect", "child", "pass", "twice"):
