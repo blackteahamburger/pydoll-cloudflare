@@ -1,37 +1,44 @@
 """Listen to one tab until the current main document is ready."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from functools import partial
-from http import HTTPStatus
+from typing import Literal
 
 from pydoll import Tab
 from pydoll.commands import PageCommands
 from pydoll.exceptions import (
     CommandExecutionTimeout,
-    ConnectionException,
     ProtocolException,
     TargetCrashed,
+    WaitTimeout,
 )
 from pydoll.protocol.page.types import Frame
 
-from ._compat import click_turnstile, page_load_event, watch_disconnect
-from ._core import Navigation, NavigationResult, reserve, stop_tasks
+from ._compat import (
+    click_turnstile,
+    disable_events,
+    page_load_event,
+    require_connection,
+    watch_disconnect,
+)
+from ._core import Navigation, NavigationResult, logger, reserve, stop_tasks
 from ._embedded import handle_form
 
 
 async def _disable(
-    disable: Callable[[], Awaitable[object]],
+    tab: Tab,
+    domain: Literal["Page", "Network"],
     _exc_type: object,
     error: BaseException | None,
     _tb: object,
 ) -> None:
     # Preserve the original error if cleanup itself times out.
     try:
-        await disable()
-    except (ConnectionException, TargetCrashed):
-        # A closed target no longer has event domains to restore.
+        await disable_events(tab, domain)
+    except TargetCrashed:
+        # The renderer cannot answer Page.disable or Network.disable.
         pass
     except ProtocolException as exc:
         if error is None:
@@ -42,10 +49,10 @@ async def _disable(
 async def _listen(tab: Tab, nav: Navigation, stack: AsyncExitStack) -> None:
     # CDP can accept an enable command before its reply is cancelled.
     if not tab.page_events_enabled:
-        stack.push_async_exit(partial(_disable, tab.disable_page_events))
+        stack.push_async_exit(partial(_disable, tab, "Page"))
         await tab.enable_page_events()
     if not tab.network_events_enabled:
-        stack.push_async_exit(partial(_disable, tab.disable_network_events))
+        stack.push_async_exit(partial(_disable, tab, "Network"))
         await tab.enable_network_events()
     for event in nav.events:
         # PyDoll 3.0.1 uses a bare dict in the callback type (PyDoll PR #494).
@@ -54,6 +61,7 @@ async def _listen(tab: Tab, nav: Navigation, stack: AsyncExitStack) -> None:
 
 
 async def _frame(tab: Tab, nav: Navigation) -> Frame:
+    require_connection(tab)
     tree = await tab.execute_command(
         PageCommands.get_frame_tree(), timeout=nav.command_timeout
     )
@@ -69,12 +77,14 @@ async def _wait(
 ) -> NavigationResult:
     # A fragment change has no new load event. An explicit selector still
     # applies to the current document without starting a second navigation.
-    ready = not nav.initial
-    if ready:
+    can_start = not nav.initial
+    if can_start:
+        require_connection(tab)
         nav.result = NavigationResult(await tab.current_url(), None)
         if turnstile_response_selector is None:
             return nav.result
         nav.loader = (await _frame(tab, nav))["loaderId"]
+        nav.loaded.set()
 
     disconnected = asyncio.create_task(watch_disconnect(tab))
     disconnected.add_done_callback(nav.queue.put_nowait)
@@ -82,16 +92,12 @@ async def _wait(
     try:
         while True:
             if (
-                ready
+                can_start
                 and action is None
                 and (nav.result is not None or auto_click)
                 and nav.matches(await _frame(tab, nav))
             ):
-                if (
-                    nav.result is not None
-                    and nav.result.status_code is not None
-                    and nav.result.status_code >= HTTPStatus.BAD_REQUEST
-                ):
+                if nav.result is not None and nav.http_error:
                     return nav.result
 
                 # A marked document must be replaced. A normal form can
@@ -116,7 +122,7 @@ async def _wait(
                 continue
 
             previous = nav.loader
-            ready = nav.accept(event)
+            can_start = nav.accept(event)
             if previous != nav.loader:
                 await stop_tasks(action)
                 action = None
@@ -144,11 +150,12 @@ async def navigate(
         auto_click: Let PyDoll try a checkbox on a marked document or a single
             embedded Turnstile widget. False keeps both waits passive.
         turnstile_response_selector: CSS selector for one required response input.
-            By default, detect a single standard widget at document readiness.
+            Check for a single standard widget from DOMContentLoaded onward.
             Provide a selector for a late input or a page with multiple forms.
 
     Returns:
-        The final URL, HTTP status and whether a Challenge Page was seen.
+        The final URL and HTTP status, plus independent flags for Challenge
+        Pages and embedded Turnstile forms seen during this visit.
 
     Raises:
         ValueError: A navigation argument is invalid or the selector is ambiguous.
@@ -179,8 +186,12 @@ async def navigate(
                     auto_click=auto_click,
                     turnstile_response_selector=turnstile_response_selector,
                 )
-        except (TimeoutError, CommandExecutionTimeout) as exc:
-            raise nav.expired() from exc
+        except (TimeoutError, CommandExecutionTimeout, WaitTimeout) as exc:
+            error = nav.expired()
+            logger.debug("Navigation timed out. %s", error)
+            raise error from exc
     if raise_for_status:
         result.raise_for_status()
+    if nav.embedded_turnstile:
+        return replace(result, embedded_turnstile=True)
     return result

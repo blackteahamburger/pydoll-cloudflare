@@ -84,6 +84,10 @@ def _dom(t: float) -> Event:
     return {"method": PageEvent.DOM_CONTENT_EVENT_FIRED, "params": {"timestamp": t}}
 
 
+def _load(t: float) -> Event:
+    return {"method": PageEvent.LOAD_EVENT_FIRED, "params": {"timestamp": t}}
+
+
 class StateTests(unittest.TestCase):
     """Match response metadata and readiness across document changes."""
 
@@ -108,6 +112,31 @@ class StateTests(unittest.TestCase):
     def test_early_readiness(self) -> None:
         self.assertFalse(self.n.accept(_dom(11)))
         self.assertTrue(self.n.accept(_document()))
+
+    def test_load_milestones_follow_the_current_document(self) -> None:
+        nav = Navigation(URL, 4, PageEvent.LOAD_EVENT_FIRED)
+        nav.start({"frameId": "root", "loaderId": "one"})
+        self.assertFalse(nav.accept(_load(9)))
+        self.assertFalse(nav.accept(_dom(11)))
+        self.assertTrue(nav.accept(_document()))
+        self.assertFalse(nav.loaded.is_set())
+        self.assertTrue(nav.accept(_load(12)))
+        self.assertTrue(nav.loaded.is_set())
+        self.assertFalse(nav.accept(_document("two", 13)))
+        self.assertFalse(nav.loaded.is_set())
+        self.assertFalse(nav.accept(_load(12)))
+        self.assertTrue(nav.accept(_load(14)))  # Missing DOMContentLoaded.
+        self.assertTrue(nav.loaded.is_set())
+
+    def test_only_successful_unmarked_pages_start_early(self) -> None:
+        for headers in ({"cf-mitigated": "challenge"}, {}):
+            nav = Navigation(URL, 4, PageEvent.LOAD_EVENT_FIRED)
+            nav.start({"frameId": "root", "loaderId": "one"})
+            self.assertFalse(nav.accept(_document(status=403, headers=headers)))
+            self.assertFalse(nav.accept(_dom(11)))
+            self.assertFalse(nav.loaded.is_set())
+            self.assertTrue(nav.accept(_load(12)))
+            self.assertTrue(nav.loaded.is_set())
 
     def test_challenge_replacement(self) -> None:
         held = {"CF-MitIgAtEd": "challenge"}
@@ -278,6 +307,34 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             await navigate(tab, URL)
         self.assertEqual(tab.remove_callback.await_count, 8)
 
+    async def test_crash_during_cleanup_keeps_the_original_disconnect(self) -> None:
+        tab = _mock_tab(page=False, network=False)
+        lost = WebSocketConnectionClosed("Lost the page")
+        tab.execute_command.side_effect = lost
+        tab.disable_network_events.side_effect = TargetCrashed()
+        with self.assertRaises(WebSocketConnectionClosed) as caught:
+            await navigate(tab, URL)
+        self.assertIs(caught.exception, lost)
+        tab.disable_page_events.assert_awaited_once()
+        self.assertEqual(tab.remove_callback.await_count, 4)
+
+    async def test_detached_session_forgets_only_owned_domains(self) -> None:
+        for page, network in ((True, False), (False, True), (False, False)):
+            with self.subTest(page=page, network=network):
+                tab = _mock_tab(page=page, network=network)
+                connection = tab._connection_handler
+                connection._is_connection_healthy.return_value = False
+                tab.execute_command.side_effect = WebSocketConnectionClosed()
+                with self.assertRaises(WebSocketConnectionClosed):
+                    await navigate(tab, URL)
+                tab.disable_page_events.assert_not_awaited()
+                tab.disable_network_events.assert_not_awaited()
+                self.assertEqual(tab.remove_callback.await_count, 4)
+                forgotten = connection._domains_manager.forget.call_args_list
+                methods = [c.args[0] for c in forgotten]
+                self.assertEqual("Page.enable" in methods, not page)
+                self.assertEqual("Network.enable" in methods, not network)
+
     async def test_ordinary_wait_timeout(self) -> None:
         tab = _mock_tab()
         tab.execute_command.return_value = {
@@ -339,13 +396,14 @@ class FormTests(_InteractionCase):
         self.clicking = asyncio.Event()
         self.stopped = asyncio.Event()
 
-    async def probe(self, _script: str, **options: int) -> str | bool:
+    async def probe(self, _script: str, **options: int) -> str:
         self.assertGreaterEqual(options["timeout"], 1)
         if self.tab.wait_for_script.await_count == 1:
             return "click"
         self.waiting.set()
         try:
-            return await self.response.wait()
+            await self.response.wait()
+            return "ready"
         finally:
             self.drained.set()
 
@@ -363,12 +421,95 @@ class FormTests(_InteractionCase):
         self.tab._handle_cloudflare_turnstile.assert_awaited_once()
         self.assertTrue(self.drained.is_set())
 
+    async def test_already_populated_form_counts_without_interaction(self) -> None:
+        self.tab.wait_for_script.side_effect = ["ready"]
+        result = await navigate(self.tab, URL, timeout=1)
+        self.assertEqual(
+            result, NavigationResult(URL + "one", 200, embedded_turnstile=True)
+        )
+        self.tab._handle_cloudflare_turnstile.assert_not_called()
+
+    async def test_passive_selector_counts_without_interaction(self) -> None:
+        self.tab.wait_for_script.side_effect = ["passive", "ready"]
+        result = await navigate(
+            self.tab, URL, timeout=1, turnstile_response_selector="#form input"
+        )
+        self.assertEqual(
+            result, NavigationResult(URL + "one", 200, embedded_turnstile=True)
+        )
+        self.tab._handle_cloudflare_turnstile.assert_not_called()
+
+    async def test_load_does_not_repeat_or_finish_a_pending_action(self) -> None:
+        self.tab._browser.options.page_load_state = PageLoadState.COMPLETE
+        self.tab._handle_cloudflare_turnstile.side_effect = self.hold_click
+        job = asyncio.create_task(navigate(self.tab, URL, timeout=2))
+        await asyncio.wait_for(self.clicking.wait(), 1)
+        self.emit(_dom(11))
+        self.emit(_load(12))
+        self.emit(_load(12))
+        await asyncio.sleep(0)
+        self.assertFalse(job.done())
+        self.response.set()
+        self.assertEqual(
+            await job, NavigationResult(URL + "one", 200, embedded_turnstile=True)
+        )
+        self.assertTrue(self.stopped.is_set())
+        self.tab._handle_cloudflare_turnstile.assert_awaited_once()
+
+    async def test_form_ready_before_load_can_still_time_out_on_document(self) -> None:
+        self.tab._browser.options.page_load_state = PageLoadState.COMPLETE
+        self.tab.wait_for_script.side_effect = ["ready"]
+        with (
+            self.assertLogs("pydoll_cloudflare", "DEBUG") as logs,
+            self.assertRaisesRegex(WaitTimeout, "Document"),
+        ):
+            await navigate(self.tab, URL, timeout=0.15)
+        output = " ".join(logs.output)
+        self.assertIn("DOMContentLoaded", output)
+        self.assertIn("already populated", output)
+        self.assertIn("Document did not become ready", output)
+        self.tab._handle_cloudflare_turnstile.assert_not_called()
+        self.assertEqual(self.tab.remove_callback.await_count, 5)
+
+    async def test_replacement_cancels_an_early_form_and_requires_its_own_load(
+        self,
+    ) -> None:
+        self.tab._browser.options.page_load_state = PageLoadState.COMPLETE
+        self.tab._handle_cloudflare_turnstile.side_effect = self.hold_click
+        job = asyncio.create_task(navigate(self.tab, URL, timeout=2))
+        await asyncio.wait_for(self.clicking.wait(), 1)
+        self.frame = "two"
+        self.emit(_document("two", 13))
+        self.emit(_load(12))
+        await asyncio.wait_for(self.stopped.wait(), 1)
+        self.assertFalse(job.done())
+        self.tab.wait_for_script.side_effect = ["skip"]
+        self.emit(_load(14))
+        self.assertEqual(
+            await job, NavigationResult(URL + "two", 200, embedded_turnstile=True)
+        )
+        self.assertTrue(self.drained.is_set())
+        self.tab._handle_cloudflare_turnstile.assert_awaited_once()
+
+    async def test_debug_records_attempt_and_response_without_page_data(self) -> None:
+        self.response.set()
+        with self.assertLogs("pydoll_cloudflare", "DEBUG") as logs:
+            await navigate(self.tab, URL, turnstile_response_selector="#private")
+        output = " ".join(logs.output)
+        self.assertIn("Starting PyDoll's checkbox handler", output)
+        self.assertIn("response is ready", output)
+        self.assertNotIn("#private", output)
+        self.assertNotIn(URL, output)
+        self.assertNotIn("clicked", output)
+
     async def test_passive_form_still_waits_for_a_response(self) -> None:
         job = asyncio.create_task(navigate(self.tab, URL, auto_click=False, timeout=2))
         await asyncio.wait_for(self.waiting.wait(), 1)
         self.assertFalse(job.done())
         self.response.set()
-        self.assertEqual(await job, NavigationResult(URL + "one", 200))
+        self.assertEqual(
+            await job, NavigationResult(URL + "one", 200, embedded_turnstile=True)
+        )
         self.tab._handle_cloudflare_turnstile.assert_not_called()
 
     async def test_response_stops_pending_checkbox_search(self) -> None:
@@ -377,7 +518,9 @@ class FormTests(_InteractionCase):
         await asyncio.wait_for(self.clicking.wait(), 1)
         self.emit(_dom(12))
         self.response.set()
-        self.assertEqual(await job, NavigationResult(URL + "one", 200))
+        self.assertEqual(
+            await job, NavigationResult(URL + "one", 200, embedded_turnstile=True)
+        )
         self.assertTrue(self.stopped.is_set())
         self.tab._handle_cloudflare_turnstile.assert_awaited_once()
 
@@ -424,7 +567,12 @@ class FormTests(_InteractionCase):
 
         self.tab._handle_cloudflare_turnstile.side_effect = replace
         result = await navigate(self.tab, URL, timeout=1)
-        self.assertEqual(result, NavigationResult(URL + "two", 200, challenged=True))
+        self.assertEqual(
+            result,
+            NavigationResult(
+                URL + "two", 200, challenged=True, embedded_turnstile=True
+            ),
+        )
         self.assertEqual(self.tab._handle_cloudflare_turnstile.await_count, 2)
 
 
@@ -439,10 +587,42 @@ class InteractionTests(_InteractionCase):
             self.tab._browser.options.page_load_state, PageLoadState.COMPLETE
         )
 
+    async def test_disconnect_with_load_events_already_queued(self) -> None:
+        # Both events can precede the disconnect notification in the queue.
+        self.first = _document()
+        self.tab._connection_handler._is_connection_healthy.return_value = False
+        with self.assertRaises(WebSocketConnectionClosed):
+            await navigate(self.tab, URL, timeout=1)
+        self.tab.execute_command.assert_awaited_once()
+        self.tab.wait_for_script.assert_not_awaited()
+
+    async def test_disconnect_after_frame_lookup_skips_the_form_probe(self) -> None:
+        self.first = _document()
+
+        def reply(command: dict[str, object], *, timeout: int) -> dict[str, object]:
+            result = self.execute(command, timeout=timeout)
+            if command["method"] == "Page.getFrameTree":
+                self.tab._connection_handler._is_connection_healthy.return_value = False
+            return result
+
+        self.tab.execute_command.side_effect = reply
+        with self.assertRaises(WebSocketConnectionClosed):
+            await navigate(self.tab, URL, timeout=1)
+        self.tab.wait_for_script.assert_not_awaited()
+
+    async def test_same_document_lookup_after_disconnect(self) -> None:
+        self.tab.execute_command.side_effect = None
+        self.tab.execute_command.return_value = {"result": {"frameId": "root"}}
+        self.tab._connection_handler._is_connection_healthy.return_value = False
+        with self.assertRaises(WebSocketConnectionClosed):
+            await navigate(self.tab, URL, timeout=1)
+        self.tab.current_url.assert_not_awaited()
+
     async def test_interactive_document_is_ready_without_window_load(self) -> None:
         self.first = _document()
         result = await navigate(self.tab, URL, timeout=1)
         self.assertEqual(result, NavigationResult(URL + "one", 200))
+        self.assertFalse(result.embedded_turnstile)
 
     async def test_replacement_drains_previous_handler(self) -> None:
         stopped = asyncio.Event()
@@ -511,7 +691,12 @@ class InteractionTests(_InteractionCase):
         result = await navigate(
             self.tab, URL, timeout=2, turnstile_response_selector="#form input"
         )
-        self.assertEqual(result, NavigationResult(URL + "two", 200, challenged=True))
+        self.assertEqual(
+            result,
+            NavigationResult(
+                URL + "two", 200, challenged=True, embedded_turnstile=True
+            ),
+        )
         handler.assert_awaited_once_with({}, time_to_wait_captcha=2)
         self.assertIn("#form input", self.tab.wait_for_script.await_args.args[0])
 

@@ -6,6 +6,7 @@ import asyncio
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
+from http import HTTPStatus
 from math import ceil, isfinite
 from threading import Lock
 from typing import TYPE_CHECKING, cast
@@ -37,7 +38,7 @@ type Event = dict[str, object]
 
 _busy: set[int] = set()
 _lock = Lock()
-_log = logging.getLogger("pydoll_cloudflare")
+logger = logging.getLogger("pydoll_cloudflare")
 
 
 class ChallengeTimeout(WaitTimeout):
@@ -52,11 +53,14 @@ class NavigationResult:
         url: HTTP response URL or the current URL for a same-document navigation.
         status_code: HTTP status, or None if there was no new document.
         challenged: Whether a marked main document was seen during this call.
+        embedded_turnstile: Whether an eligible embedded Turnstile form was
+            detected during this call, even if its response was already present.
     """
 
     url: str
     status_code: int | None
     challenged: bool = False
+    embedded_turnstile: bool = False
 
     def raise_for_status(self) -> None:
         """Apply PyDoll's own HTTP error policy when a response exists."""
@@ -84,7 +88,7 @@ def reserve(tab: object) -> Generator[None, None, None]:
             _busy.remove(key)
 
 
-async def stop_tasks(*tasks: asyncio.Task[None] | None) -> None:
+async def stop_tasks(*tasks: asyncio.Task[object] | None) -> None:
     """Cancel and drain all owned tasks, including any that already finished."""
     active = [task for task in tasks if task is not None]
     for task in active:
@@ -116,18 +120,30 @@ class Navigation:
         self.ready_event = ready_event
         self.events = (
             NetworkEvent.RESPONSE_RECEIVED,
-            ready_event,
+            *{PageEvent.DOM_CONTENT_EVENT_FIRED, ready_event},
             InspectorEvent.TARGET_CRASHED,
             InspectorEvent.DETACHED,
         )
         self.frame = ""
         self.initial = ""
         self.loader = ""
+        self.loaded = asyncio.Event()
+        self.dom_at = -1.0
         self.ready_at = -1.0
         self.response_at = -1.0
         self.challenged = False
+        self.embedded_turnstile = False
         self.waiting_for_form = False
         self.result: NavigationResult | None = None
+
+    @property
+    def http_error(self) -> bool:
+        """Whether the current document should go straight to the HTTP check."""
+        return (
+            self.result is not None
+            and self.result.status_code is not None
+            and self.result.status_code >= HTTPStatus.BAD_REQUEST
+        )
 
     def expired(self) -> WaitTimeout:
         """Classify a missed deadline.
@@ -171,11 +187,43 @@ class Navigation:
                 return
         self.queue.put_nowait(event)
 
+    def _accept_document(self, event: Event) -> bool:
+        params = cast("ResponseReceivedEvent", event).get("params")
+        if (
+            not params
+            or params["type"] != "Document"
+            or params.get("frameId") != self.frame
+        ):
+            return False
+        if (not self.loader and params["loaderId"] != self.initial) or (
+            params["timestamp"] < self.response_at
+        ):
+            return False
+        if self.loader != params["loaderId"]:
+            self.loaded.clear()
+        self.loader = params["loaderId"]
+        self.response_at = params["timestamp"]
+        doc = params["response"]
+        if any(
+            k.lower() == "cf-mitigated" and v == "challenge"
+            for k, v in doc["headers"].items()
+        ):
+            if not self.challenged:
+                logger.info(
+                    "Waiting for a new document after a Cloudflare Challenge Page."
+                )
+            self.challenged = True
+            self.result = None
+        else:
+            self.result = NavigationResult(doc["url"], doc["status"], self.challenged)
+        return True
+
     def accept(self, event: Event) -> bool:
         """Apply a queued event to the current main document.
 
         Returns:
-            Whether the current main document reached the configured load state.
+            Whether the current document can start its handler. Embedded forms
+            can start at DOMContentLoaded, before the configured load event.
 
         Raises:
             TargetCrashed: The renderer crashed.
@@ -186,38 +234,30 @@ class Navigation:
             raise TargetCrashed
         if method == InspectorEvent.DETACHED:
             raise WebSocketConnectionClosed
-        if method == self.ready_event:
+        if method in {PageEvent.DOM_CONTENT_EVENT_FIRED, self.ready_event}:
             ready = cast("DomContentEventFiredEvent | LoadEventFiredEvent", event).get(
                 "params"
             )
             if ready:
-                self.ready_at = max(self.ready_at, ready["timestamp"])
-        elif method == NetworkEvent.RESPONSE_RECEIVED:
-            p = cast("ResponseReceivedEvent", event).get("params")
-            if not p or p.get("frameId") != self.frame or p["type"] != "Document":
-                return False
-            if (not self.loader and p["loaderId"] != self.initial) or (
-                p["timestamp"] < self.response_at
-            ):
-                return False
-            self.loader = p["loaderId"]
-            self.response_at = p["timestamp"]
-            doc = p["response"]
-            if any(
-                k.lower() == "cf-mitigated" and v == "challenge"
-                for k, v in doc["headers"].items()
-            ):
-                if not self.challenged:
-                    _log.info(
-                        "Waiting for a new document after a Cloudflare Challenge Page."
-                    )
-                self.challenged = True
-                self.result = None
-            else:
-                self.result = NavigationResult(
-                    doc["url"], doc["status"], self.challenged
-                )
-        return self.ready_at >= self.response_at and bool(self.loader)
+                self.dom_at = max(self.dom_at, ready["timestamp"])
+                if method == self.ready_event:
+                    self.ready_at = max(self.ready_at, ready["timestamp"])
+        elif method == NetworkEvent.RESPONSE_RECEIVED and not self._accept_document(
+            event
+        ):
+            return False
+        if not self.loader:
+            return False
+        if self.ready_at >= self.response_at:
+            if not self.loaded.is_set():
+                logger.debug("Document reached %s.", self.ready_event.value)
+                self.loaded.set()
+            return True
+        return (
+            self.dom_at >= self.response_at
+            and self.result is not None
+            and not self.http_error
+        )
 
     def matches(self, frame: Frame) -> bool:
         """Compare a frame tree snapshot with the last response.

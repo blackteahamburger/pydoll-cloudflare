@@ -32,7 +32,7 @@ class WidgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_automatic_form_succeeds_without_click(self) -> None:
         url = self.base + "/automatic-form"
         result = await navigate(self.tab, url, timeout=20, auto_click=False)
-        self.assertEqual(result, NavigationResult(url, 200))
+        self.assertEqual(result, NavigationResult(url, 200, embedded_turnstile=True))
         self.assertEqual(await self.tab.title(), "Ready")
         self.assertEqual(self.requests, ["/automatic-form"])
 
@@ -49,7 +49,7 @@ class WidgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIsInstance(raised.exception, ChallengeTimeout)
         self.requests.clear()
         result = await navigate(self.tab, url, timeout=20)
-        self.assertEqual(result, NavigationResult(url, 200))
+        self.assertEqual(result, NavigationResult(url, 200, embedded_turnstile=True))
         self.assertEqual(await self.tab.title(), "Ready")
         self.assertEqual(self.requests, ["/interactive-form"])
 
@@ -95,7 +95,9 @@ class WidgetTests(unittest.IsolatedAsyncioTestCase):
         )
         self.requests.clear()
         result = await navigate(self.tab, self.base + "/embedded", timeout=20)
-        self.assertEqual(result, NavigationResult(self.base + "/ok", 200))
+        self.assertEqual(
+            result, NavigationResult(self.base + "/ok", 200, embedded_turnstile=True)
+        )
         self.assertEqual(self.requests, ["/embedded", "/ok"])
 
 
@@ -109,7 +111,9 @@ class BlockingWidgetTests(unittest.TestCase):
         with SyncBrowser(options=options(BINARY, test_widget=True)) as browser:
             tab = browser.start()
             result = visit(tab, url, timeout=20)
-            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(
+                result, NavigationResult(url, 200, embedded_turnstile=True)
+            )
             self.assertEqual(tab.title(), "Ready")
 
     def test_late_interaction_then_http_error(self) -> None:

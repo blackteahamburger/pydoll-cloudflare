@@ -187,6 +187,20 @@ def _pages(*, test_widget: bool) -> dict[str, _Page]:
             ),
         ),
     }
+    # Hold window.load until the test releases the image request.
+    image = '<img src="/pixel">'
+    form = pages["/pending-form"][2]
+    pages["/slow-form"] = (200, {}, form + image)
+    pages["/form-at-load"] = (
+        200,
+        {},
+        image
+        + f"""<script>
+        window.addEventListener('load', () => {{
+            document.body.insertAdjacentHTML('beforeend', '{form}')
+        }})
+        </script>""",
+    )
     for status in (403, 404, 503):
         pages[f"/{status}"] = (
             status,
@@ -217,6 +231,7 @@ def _pages(*, test_widget: bool) -> dict[str, _Page]:
     for path, target in {
         "/twice": "/pass",
         "/pass": "/ok",
+        "/to-form": "/form",
         "/to-error": "/404",
         "/to-jump": "/jump",
     }.items():

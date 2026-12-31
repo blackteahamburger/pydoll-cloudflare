@@ -9,12 +9,14 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
 from pydoll import NetworkEvent
+from pydoll.commands import TargetCommands
 from pydoll.constants import PageLoadState
 from pydoll.exceptions import (
     ConnectionException,
     HTTPError,
     NavigationError,
     WaitTimeout,
+    WebSocketConnectionClosed,
 )
 from site_fixture import BINARY, AsyncBrowser, SyncBrowser, options, site
 
@@ -49,11 +51,28 @@ class _BrowserTestCase(unittest.IsolatedAsyncioTestCase):
 class EmbeddedTests(_BrowserTestCase):
     """Exercise form readiness without external scripts."""
 
+    async def test_both_flags_survive_an_automatic_visit_and_reset_on_reuse(
+        self,
+    ) -> None:
+        result = await navigate(
+            self.tab, self.base + "/to-form", timeout=5, auto_click=False
+        )
+        self.assertEqual(
+            result,
+            NavigationResult(
+                self.base + "/form", 200, challenged=True, embedded_turnstile=True
+            ),
+        )
+        url = self.base + "/ok"
+        self.assertEqual(await navigate(self.tab, url), NavigationResult(url, 200))
+
     async def test_embedded_form(self) -> None:
         url = self.base + "/form"
         with patch.object(self.tab, CLICK_METHOD) as handler:
             result = await navigate(self.tab, url, timeout=5)
-            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(
+                result, NavigationResult(url, 200, embedded_turnstile=True)
+            )
             with self.assertRaises(WaitTimeout):
                 await navigate(
                     self.tab,
@@ -83,7 +102,7 @@ class EmbeddedTests(_BrowserTestCase):
                 turnstile_response_selector="#first input",
                 timeout=3,
             ),
-            NavigationResult(url + "#first", None),
+            NavigationResult(url + "#first", None, embedded_turnstile=True),
         )
         self.assertEqual(self.requests, ["/form"])
 
@@ -101,9 +120,93 @@ class EmbeddedTests(_BrowserTestCase):
             await self.tab.execute_script(
                 "document.querySelector('input').value='ready'"
             )
-            self.assertEqual(await task, NavigationResult(url, 200))
+            self.assertEqual(
+                await task, NavigationResult(url, 200, embedded_turnstile=True)
+            )
             handler.assert_awaited_once()
         self.assertEqual(self.requests, ["/pending-form"])
+
+    async def test_early_form_still_waits_for_the_configured_load_event(self) -> None:
+        url = self.base + "/slow-form"
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def hold(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        with patch.object(self.tab, CLICK_METHOD, side_effect=hold) as handler:
+            async with asyncio.TaskGroup() as tasks:
+                task = tasks.create_task(navigate(self.tab, url, timeout=8))
+                try:
+                    await asyncio.wait_for(started.wait(), 3)
+                    self.assertTrue(await asyncio.to_thread(self.requested.wait, 1))
+                    await self.tab.execute_script(
+                        "document.querySelector('input').value='ready'"
+                    )
+                    await asyncio.wait_for(stopped.wait(), 2)
+                    self.assertFalse(task.done())
+                finally:
+                    self.release.set()
+            self.assertEqual(
+                task.result(), NavigationResult(url, 200, embedded_turnstile=True)
+            )
+            handler.assert_awaited_once()
+        self.assertEqual(self.requests, ["/slow-form", "/pixel"])
+
+    async def test_form_inserted_at_window_load(self) -> None:
+        url = self.base + "/form-at-load"
+        started = asyncio.Event()
+
+        def mark_click(*_args: object, **_kwargs: object) -> None:
+            started.set()
+
+        with patch.object(self.tab, CLICK_METHOD, side_effect=mark_click) as handler:
+            async with asyncio.TaskGroup() as tasks:
+                task = tasks.create_task(navigate(self.tab, url, timeout=8))
+                try:
+                    self.assertTrue(await asyncio.to_thread(self.requested.wait, 3))
+                    await self.tab.wait_for_script(
+                        "document.readyState === 'interactive'", timeout=2
+                    )
+                    handler.assert_not_called()
+                finally:
+                    self.release.set()
+                await asyncio.wait_for(started.wait(), 2)
+                await self.tab.execute_script(
+                    "document.querySelector('input').value='ready'"
+                )
+            self.assertEqual(
+                task.result(), NavigationResult(url, 200, embedded_turnstile=True)
+            )
+            handler.assert_awaited_once()
+
+    async def test_early_form_removed_or_duplicated_before_load(self) -> None:
+        url = self.base + "/slow-form"
+        for change in (
+            "document.querySelector('form').remove()",
+            "document.body.append(document.querySelector('form').cloneNode(true))",
+        ):
+            self.release.clear()
+
+            async def update(
+                *_args: object, script: str = change, **_kw: object
+            ) -> None:
+                await self.tab.execute_script(script)
+                self.release.set()
+
+            with (
+                self.subTest(change=change),
+                patch.object(self.tab, CLICK_METHOD, side_effect=update) as handler,
+            ):
+                result = await navigate(self.tab, url, timeout=4)
+                self.assertEqual(
+                    result, NavigationResult(url, 200, embedded_turnstile=True)
+                )
+                handler.assert_awaited_once()
 
     async def test_automatic_detection_with_a_late_input(self) -> None:
         # The app uses DOMContentLoaded. The placeholder is present at that point.
@@ -111,7 +214,9 @@ class EmbeddedTests(_BrowserTestCase):
         with patch.object(self.tab, CLICK_METHOD) as handler:
             url = self.base + "/late-input"
             result = await navigate(self.tab, url, timeout=3, auto_click=False)
-            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(
+                result, NavigationResult(url, 200, embedded_turnstile=True)
+            )
             self.assertEqual(await self.tab.title(), "Ready")
             handler.assert_not_called()
 
@@ -120,13 +225,15 @@ class EmbeddedTests(_BrowserTestCase):
         result = await navigate(
             self.tab, url, timeout=4, turnstile_response_selector='input[name="custom"]'
         )
-        self.assertEqual(result, NavigationResult(url, 200))
+        self.assertEqual(result, NavigationResult(url, 200, embedded_turnstile=True))
         self.assertEqual(await self.tab.title(), "Ready")
 
     async def test_multi_widget_page_never_clicks_the_wrong_form(self) -> None:
         url = self.base + "/two-forms"
         with patch.object(self.tab, CLICK_METHOD) as handler:
-            await navigate(self.tab, url, timeout=3)
+            self.assertEqual(
+                await navigate(self.tab, url, timeout=3), NavigationResult(url, 200)
+            )
             with self.assertRaisesRegex(ValueError, "single response field"):
                 await navigate(
                     self.tab, url, timeout=3, turnstile_response_selector="form input"
@@ -134,7 +241,9 @@ class EmbeddedTests(_BrowserTestCase):
             result = await navigate(
                 self.tab, url, timeout=3, turnstile_response_selector="#second input"
             )
-            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(
+                result, NavigationResult(url, 200, embedded_turnstile=True)
+            )
             self.assertEqual(await self.tab.title(), "Second ready")
             handler.assert_not_called()
 
@@ -156,7 +265,9 @@ class EmbeddedTests(_BrowserTestCase):
                 timeout=3,
                 turnstile_response_selector='input[name="custom"]',
             )
-            self.assertEqual(result, NavigationResult(url, 200))
+            self.assertEqual(
+                result, NavigationResult(url, 200, embedded_turnstile=True)
+            )
             self.assertEqual(await self.tab.title(), "Ready")
             handler.assert_awaited_once()
             for selector in ("div", "input[=bad]"):
@@ -200,7 +311,10 @@ class EmbeddedTests(_BrowserTestCase):
             task = asyncio.create_task(navigate(self.tab, url, timeout=6))
             await asyncio.wait_for(started.wait(), 3)
             await self.tab.execute_script("location.replace('/ok')")
-            self.assertEqual(await task, NavigationResult(self.base + "/ok", 200))
+            self.assertEqual(
+                await task,
+                NavigationResult(self.base + "/ok", 200, embedded_turnstile=True),
+            )
             handler.assert_awaited_once()
             self.assertTrue(stopped.is_set())
         self.assertEqual(self.requests, ["/pending-form", "/ok"])
@@ -456,6 +570,56 @@ class AsyncTests(_BrowserTestCase):
         with self.assertRaises(ConnectionException):
             await asyncio.wait_for(task, 1.5)
 
+    async def test_window_close_during_load_does_not_reconnect(self) -> None:
+        other = await self.browser.new_tab()
+        target = self.tab.target_id
+        if target is None:
+            self.fail("Missing target for the initial tab")
+        with self.assertNoLogs("pydoll.connection.connection_handler", "WARNING"):
+            task = asyncio.create_task(navigate(self.tab, self.base + "/image"))
+            try:
+                self.assertTrue(await asyncio.to_thread(self.requested.wait, 4))
+                # Closing the target outside Tab.close() leaves the Tab object
+                # and its listeners in place, just like a user's close button.
+                await self.browser.execute_command(TargetCommands.close_target(target))
+                with self.assertRaises(WebSocketConnectionClosed):
+                    await asyncio.wait_for(task, 2)
+            finally:
+                self.release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(
+            self.tab.page_events_enabled or self.tab.network_events_enabled
+        )
+        self.assertEqual((await navigate(other, self.base + "/ok")).status_code, 200)
+
+    async def test_socket_loss_keeps_caller_domains_on_reconnect(self) -> None:
+        tab = self.tab
+        await tab.enable_network_events()
+        task = asyncio.create_task(navigate(tab, self.base + "/image"))
+        try:
+            self.assertTrue(await asyncio.to_thread(self.requested.wait, 4))
+            # Drop only the socket. The same target must be reusable.
+            socket = tab._connection_handler._ws_connection  # pyright: ignore[reportPrivateUsage]
+            if socket is None:
+                self.fail("Expected a live CDP connection")
+            await socket.close()
+            with self.assertRaises(WebSocketConnectionClosed):
+                await asyncio.wait_for(task, 2)
+        finally:
+            self.release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(tab.network_events_enabled)
+        self.assertFalse(tab.page_events_enabled)
+        # Navigation needs the Network events that PyDoll restores on reconnect.
+        self.assertEqual(
+            (await navigate(tab, self.base + "/ok", timeout=4)).status_code, 200
+        )
+        self.assertTrue(tab.network_events_enabled)
+        self.assertFalse(tab.page_events_enabled)
+        await tab.disable_network_events()
+
     async def test_future_navigation_is_out_of_scope(self) -> None:
         first = await navigate(self.tab, self.base + "/later", timeout=4)
         self.assertEqual(first.status_code, 200)
@@ -474,7 +638,10 @@ class SyncTests(unittest.TestCase):
 
     def test_embedded_form(self) -> None:
         url = self.base + "/form"
-        self.assertEqual(visit(self.tab, url, timeout=5), NavigationResult(url, 200))
+        self.assertEqual(
+            visit(self.tab, url, timeout=5),
+            NavigationResult(url, 200, embedded_turnstile=True),
+        )
         with self.assertRaises(WaitTimeout):
             visit(
                 self.tab, url, turnstile_response_selector="#second input", timeout=0.3
