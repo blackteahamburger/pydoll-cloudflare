@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pydoll-cloudflare"
-version = "0.1.0rc1"
+version = "0.1.0rc2"
 description = "Sync and async PyDoll navigation with checked HTTP status and optional Turnstile interaction."
 requires-python = ">=3.12"
 # Recheck the private tab hooks in _compat.py before changing this pin.
@@ -33,7 +33,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "examples", "docs", "README.md", "pyproject.toml", "ruff.toml"]
+include = ["src", "tests", "examples", "docs", "README.md", "DISCLAIMER.md", "pyproject.toml", "ruff.toml"]
 
 [tool.pyright]
 typeCheckingMode = "strict"

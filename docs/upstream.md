@@ -1,7 +1,7 @@
 # PyDoll compatibility
 
 The checkout uses the published `pydoll-python==3.0.1`. This version provides
-`TargetCrashed` and the four private hooks used for navigation. Recheck
+`TargetCrashed` and the private hooks used for navigation. Recheck
 [`_compat.py`](../src/pydoll_cloudflare/_compat.py) before upgrading PyDoll.
 
 ## Which load event applies?
@@ -14,6 +14,12 @@ through the tab, without mutating either. The default is `COMPLETE`.
 raises `ValueError` before registering any listeners.
 [PyDoll PR #490](https://github.com/autoscrape-labs/pydoll/pull/490) proposes
 a per-tab setting. The adapter uses only the released implementation.
+
+The visit listens for `DOMContentLoaded` as well as the configured event.
+For `INTERACTIVE` they are the same event, so the visit registers one listener.
+For `COMPLETE`, an ordinary page can begin form handling early, and the
+window's `load` event still gates the result. A replacement document resets
+that wait. Challenge Pages and HTTP errors keep the configured timing.
 
 ## Why use CDP for the visit?
 
@@ -31,6 +37,26 @@ navigation skips the recovery that `go_to()` runs for an already crashed rendere
 provides a disconnect signal even when closing a tab sends no `Inspector.detached`.
 The adapter awaits this signal on the tab's connection. This avoids polling
 the frame tree while a user is interacting with a page.
+[PyDoll PR #495](https://github.com/autoscrape-labs/pydoll/pull/495) proposes
+`Tab.wait_disconnected()` so the adapter can wait without accessing the
+private connection handler.
+
+## What happens when the connection drops?
+
+PyDoll 3.0.1 reconnects before sending a command. Even a cleanup command
+such as `Page.disable` can try to reconnect to a closed tab and produce an
+HTTP 500 from the browser's local debugging endpoint. The adapter disables
+events on a live session. For a lost session, it clears only the visit's
+entries in PyDoll's domain manager and the corresponding tab flags. If the
+target still exists, PyDoll can restore the caller's own subscriptions on the
+next connection.
+
+Closing the last window can also end the browser process before
+`Browser.stop()` runs. PyDoll 3.0.1 can log `Browser does not answer` even
+when the process already exited with code zero. The library leaves browser
+shutdown and logging to the caller.
+[PyDoll PR #499](https://github.com/autoscrape-labs/pydoll/pull/499)
+distinguishes a normal exit from a process that stops responding.
 
 ## Current-page interaction
 
