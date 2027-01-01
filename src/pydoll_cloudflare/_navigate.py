@@ -4,7 +4,7 @@ import asyncio
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from functools import partial
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydoll import Tab
 from pydoll.commands import PageCommands
@@ -14,7 +14,6 @@ from pydoll.exceptions import (
     TargetCrashed,
     WaitTimeout,
 )
-from pydoll.protocol.page.types import Frame
 
 from ._compat import (
     click_turnstile,
@@ -25,6 +24,9 @@ from ._compat import (
 )
 from ._core import Navigation, NavigationResult, logger, reserve, stop_tasks
 from ._embedded import handle_form
+
+if TYPE_CHECKING:
+    from pydoll.protocol.page.types import Frame
 
 
 async def _disable(
@@ -39,7 +41,7 @@ async def _disable(
         await disable_events(tab, domain)
     except TargetCrashed:
         # The renderer cannot answer Page.disable or Network.disable.
-        pass
+        return
     except ProtocolException as exc:
         if error is None:
             raise
@@ -60,7 +62,7 @@ async def _listen(tab: Tab, nav: Navigation, stack: AsyncExitStack) -> None:
         stack.push_async_callback(tab.remove_callback, ident)
 
 
-async def _frame(tab: Tab, nav: Navigation) -> Frame:
+async def _frame(tab: Tab, nav: Navigation) -> "Frame":
     require_connection(tab)
     tree = await tab.execute_command(
         PageCommands.get_frame_tree(), timeout=nav.command_timeout
@@ -142,27 +144,32 @@ async def navigate(
 ) -> NavigationResult:
     """Wait for the final document and any applicable Turnstile response.
 
+    The tab's load setting determines when the document is ready. Overlapping
+    visits on the same tab raise RuntimeError. A missed deadline raises
+    ChallengeTimeout while a Challenge Page awaits replacement, or PyDoll's
+    WaitTimeout otherwise. Cleanup can outlast the deadline.
+
+    PyDoll propagates navigation and connection errors. The optional status
+    check raises HTTPError if PyDoll rejects the final response.
+
     Args:
         tab: A PyDoll tab reserved for this operation.
         url: Absolute HTTP(S) address.
-        timeout: Shared deadline in seconds for navigation and interaction.
+        timeout: Positive, finite seconds shared by navigation and interaction.
         raise_for_status: Apply PyDoll's HTTP status check to the final response.
         auto_click: Let PyDoll try a checkbox on a marked document or a single
             embedded Turnstile widget. False keeps both waits passive.
-        turnstile_response_selector: CSS selector for one required response input.
-            Check for a single standard widget from DOMContentLoaded onward.
-            Provide a selector for a late input or a page with multiple forms.
+        turnstile_response_selector: CSS selector for the one response input
+            that must become nonempty. It scopes the wait only. With None,
+            check for a single standard widget from DOMContentLoaded onward.
 
     Returns:
         The final URL and HTTP status, plus independent flags for Challenge
         Pages and embedded Turnstile forms seen during this visit.
 
     Raises:
-        ValueError: A navigation argument is invalid or the selector is ambiguous.
-
-    A timeout raises ChallengeTimeout while waiting for a replacement, or
-    PyDoll's WaitTimeout otherwise. HTTP and navigation errors use PyDoll's
-    exceptions. Cleanup can outlast the deadline.
+        ValueError: The URL, timeout or load state is invalid, or the selector
+            is invalid or matches multiple elements.
     """
     if (
         turnstile_response_selector is not None

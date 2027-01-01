@@ -18,10 +18,26 @@ def navigate(
     auto_click: bool = True,
     turnstile_response_selector: str | None = None,
 ) -> NavigationResult:
-    """Run pydoll_cloudflare.navigate on a pydoll.sync.Tab.
+    """Wait for the final document and any applicable Turnstile response.
+
+    This blocking entry point runs on the tab's event loop and propagates
+    the same errors as pydoll_cloudflare.navigate, including ChallengeTimeout
+    for a pending Challenge Page and WaitTimeout for other missed deadlines.
+
+    Args:
+        tab: A pydoll.sync.Tab reserved for this operation.
+        url: Absolute HTTP(S) address.
+        timeout: Positive, finite seconds shared by navigation and interaction.
+        raise_for_status: Apply PyDoll's HTTP status check to the final response.
+        auto_click: Let PyDoll try a checkbox on a marked document or a single
+            embedded Turnstile widget. False keeps both waits passive.
+        turnstile_response_selector: CSS selector for one required response
+            input. It scopes the wait only. With None, detect a single
+            standard widget automatically.
 
     Returns:
-        The same NavigationResult as the asynchronous entry point.
+        The final URL and HTTP status, plus independent flags for Challenge
+        Pages and embedded Turnstile forms seen during this visit.
     """
     return run_sync(
         tab,

@@ -60,20 +60,15 @@ async def disable_events(tab: Tab, domain: Literal["Page", "Network"]) -> None:
         else:
             await tab.disable_network_events()
     except ConnectionException:
-        # The socket can also close while the disable command is in flight.
-        pass
-    else:
-        return
-
-    # A new CDP session starts with every domain off. PyDoll 3.0.1 remembers
-    # enables for reconnection separately from the tab's public flags.
-    domains = tab._connection_handler._domains_manager  # pyright: ignore[reportPrivateUsage]
-    if domain == "Page":
-        domains.forget(PageMethod.ENABLE)
-        tab._page_events_enabled = False  # pyright: ignore[reportPrivateUsage]
-    else:
-        domains.forget(NetworkMethod.ENABLE)
-        tab._network_events_enabled = False  # pyright: ignore[reportPrivateUsage]
+        # The socket can close while the disable command is in flight.
+        # PyDoll remembers enables separately from the tab's public flags.
+        domains = tab._connection_handler._domains_manager  # pyright: ignore[reportPrivateUsage]
+        if domain == "Page":
+            domains.forget(PageMethod.ENABLE)
+            tab._page_events_enabled = False  # pyright: ignore[reportPrivateUsage]
+        else:
+            domains.forget(NetworkMethod.ENABLE)
+            tab._network_events_enabled = False  # pyright: ignore[reportPrivateUsage]
 
 
 async def click_turnstile(tab: Tab, command_timeout: int) -> None:

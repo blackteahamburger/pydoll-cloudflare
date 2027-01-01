@@ -47,7 +47,10 @@ class ChallengeTimeout(WaitTimeout):
 
 @dataclass(frozen=True, slots=True)
 class NavigationResult:
-    """Report metadata for the checked HTTP document.
+    """Describe the final document and forms observed during a single visit.
+
+    Both flags record observations across document replacements. Neither
+    confirms a click or server-side acceptance.
 
     Attributes:
         url: HTTP response URL or the current URL for a same-document navigation.
@@ -63,7 +66,10 @@ class NavigationResult:
     embedded_turnstile: bool = False
 
     def raise_for_status(self) -> None:
-        """Apply PyDoll's own HTTP error policy when a response exists."""
+        """Raise PyDoll's HTTPError for a status outside the range 200 to 399.
+
+        A same-document navigation has no new status and passes this check.
+        """
         if self.status_code is not None:
             Response(self.status_code, url=self.url).raise_for_status()
 
@@ -149,7 +155,8 @@ class Navigation:
         """Classify a missed deadline.
 
         Returns:
-            ChallengeTimeout if the latest response was a Challenge Page.
+            ChallengeTimeout for a pending Challenge Page, or WaitTimeout
+            for a document or form that did not become ready.
         """
         if self.challenged and self.result is None:
             return ChallengeTimeout(
