@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 from unittest.mock import patch
 
 from pydoll import NetworkEvent
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 class _BrowserTestCase(unittest.IsolatedAsyncioTestCase):
     """Run each asynchronous test with its own browser and local server."""
 
+    @override
     async def asyncSetUp(self) -> None:
         self.requests: list[str] = []
         self.base, self.requested, self.release = self.enterContext(
@@ -630,6 +631,7 @@ class AsyncTests(_BrowserTestCase):
 class SyncTests(unittest.TestCase):
     """Run the same navigation policy on PyDoll's blocking facade."""
 
+    @override
     def setUp(self) -> None:
         self.base, self.requested, self.release = self.enterContext(site())
         self.browser = self.enterContext(SyncBrowser(options=options(BINARY)))

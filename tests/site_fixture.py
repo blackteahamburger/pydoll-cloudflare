@@ -7,7 +7,7 @@ from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from time import sleep
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 from urllib.parse import urlsplit
 
 from pydoll import Chrome, ChromiumOptions, Edge
@@ -274,6 +274,7 @@ def site(
     class Page(BaseHTTPRequestHandler):
         """Record document requests and serve the local routes."""
 
+        @override
         def log_message(self, *_args: object, **_kwargs: object) -> None:
             pass
 

@@ -111,6 +111,7 @@ class Navigation:
         Raises:
             ValueError: The URL or timeout is invalid.
         """
+        super().__init__()
         parts = urlsplit(url)
         if parts.scheme not in {"http", "https"} or not parts.hostname:
             msg = "An absolute HTTP(S) URL is required"

@@ -89,9 +89,11 @@ async def main() -> int:
                     turnstile_response_selector=args.turnstile_response_selector,
                 )
                 print(
-                    f"{result.status_code}  {await tab.title()}  "
-                    f"challenged={result.challenged}  "
+                    result.status_code,
+                    await tab.title(),
+                    f"challenged={result.challenged}",
                     f"embedded_turnstile={result.embedded_turnstile}",
+                    sep="  ",
                     flush=True,
                 )
             except ChallengeTimeout:

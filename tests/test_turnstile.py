@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from typing import override
 
 from pydoll.exceptions import HTTPError, WaitTimeout
 from site_fixture import BINARY, AsyncBrowser, SyncBrowser, options, site
@@ -19,6 +20,7 @@ REASON = (
 class WidgetTests(unittest.IsolatedAsyncioTestCase):
     """Verify local page transitions driven by the official test widgets."""
 
+    @override
     async def asyncSetUp(self) -> None:
         self.requests: list[str] = []
         self.base, *_ = self.enterContext(

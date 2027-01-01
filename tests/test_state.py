@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import unittest
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 from unittest.mock import MagicMock, patch
 
 from pydoll import NetworkEvent, PageEvent, Response, Tab
@@ -91,6 +91,7 @@ def _load(t: float) -> Event:
 class StateTests(unittest.TestCase):
     """Match response metadata and readiness across document changes."""
 
+    @override
     def setUp(self) -> None:
         self.n = Navigation(URL, 4, PageEvent.DOM_CONTENT_EVENT_FIRED)
         self.n.start({"frameId": "root", "loaderId": "one"})
@@ -349,6 +350,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
 class _InteractionCase(unittest.IsolatedAsyncioTestCase):
     """Drive real navigation logic with ordered and deliberately stale CDP events."""
 
+    @override
     def setUp(self) -> None:
         self.tab = _mock_tab()
         self.handlers: dict[str, Callable[[Event], None]] = {}
@@ -386,6 +388,7 @@ class _InteractionCase(unittest.IsolatedAsyncioTestCase):
 class FormTests(_InteractionCase):
     """Check cleanup and timeout handling when a document stays in place."""
 
+    @override
     def setUp(self) -> None:
         super().setUp()
         self.first = _document()

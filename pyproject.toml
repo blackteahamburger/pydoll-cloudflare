@@ -37,3 +37,16 @@ include = ["src", "tests", "examples", "docs", "README.md", "DISCLAIMER.md", "py
 
 [tool.pyright]
 typeCheckingMode = "strict"
+reportCallInDefaultInitializer = "warning"
+reportImplicitOverride = "error"
+reportImplicitStringConcatenation = "warning"
+reportImportCycles = "warning"
+reportMissingSuperCall = "warning"
+reportUninitializedInstanceVariable = "warning"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportUnreachable = "warning"
+
+# unittest initializes test fixtures in setUp() or asyncSetUp().
+[[tool.pyright.executionEnvironments]]
+root = "tests"
+reportUninitializedInstanceVariable = "none"
