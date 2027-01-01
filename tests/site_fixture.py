@@ -33,6 +33,8 @@ def options(binary: str, *, test_widget: bool = False) -> ChromiumOptions:
     """
     opts = ChromiumOptions()
     opts.binary_location = binary
+    # The first Chrome process on a fresh CI runner can take more than 10 seconds.
+    opts.start_timeout = 30
     opts.page_load_state = PageLoadState.COMPLETE
     opts.headless = True
     rules = (
